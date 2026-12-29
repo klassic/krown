@@ -1,0 +1,12 @@
+module engine
+
+// WebView2 delivers events asynchronously on the GUI thread. Read the kind
+// and value of a single event before calling webEvent again. Zero ends a batch.
+extern "KrownWeb.dll" def webInit(profile: String, homeUri: String): Unit
+extern "KrownWeb.dll" def webCreate(id: Int): Unit
+extern "KrownWeb.dll" def webCommand(id: Int, action: String, value: String): Unit
+extern "KrownWeb.dll" def webEvent(): Int
+extern "KrownWeb.dll" def webKind(): String
+extern "KrownWeb.dll" def webValue(): String
+extern "KrownWeb.dll" def webClose(id: Int): Unit
+extern "KrownWeb.dll" def webShutdown(): Unit

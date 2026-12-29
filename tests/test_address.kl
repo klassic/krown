@@ -1,0 +1,36 @@
+import address.{destination, isWebUrl}
+
+def check(input: String, expected: String): Unit = {
+  val actual = destination(input)
+  if(actual != expected) __fail("For #{input}, expected #{expected}, got #{actual}")
+  if(expected != "" && !isWebUrl(expected)) __fail("Rejected valid URL #{expected}")
+}
+
+check(" HTTPS://Example.org/Path?a=1#top ", "HTTPS://Example.org/Path?a=1#top")
+check("http://intranet/reports", "http://intranet/reports")
+check("example.org:8443/news", "https://example.org:8443/news")
+check("example.org/?ref=https://[::1]", "https://example.org/?ref=https://[::1]")
+check("localhost:8080", "http://localhost:8080")
+check("127.0.0.1:3000/?x=1", "http://127.0.0.1:3000/?x=1")
+check("[::1]:8000", "http://[::1]:8000")
+check("[2001:db8::1]", "https://[2001:db8::1]")
+check("localhost.example.org", "https://localhost.example.org")
+check("例え.テスト/日本語", "https://例え.テスト/日本語")
+check("Klassic", "https://duckduckgo.com/?q=Klassic")
+check("検索", "https://duckduckgo.com/?q=%E6%A4%9C%E7%B4%A2")
+check(" C++ & C# ", "https://duckduckgo.com/?q=C%2B%2B%20%26%20C%23")
+check("example.com tutorial", "https://duckduckgo.com/?q=example.com%20tutorial")
+
+foreach(input in [
+  " ", "file:///C:/notes", "JaVaScRiPt:alert(1)", "data:text/html,test",
+  "mailto:a@example.org", "ftp://example.org", "about:blank", "https://",
+  "https:///path", "http:/example.org", "https://bad host/", "https://x..test",
+  "https://a@b.test", "localhost:65536", "example.org:bad", "https://[::1",
+  "https://[xyz]", "http://999.0.0.1", "https://example.org/\nnext",
+  "https://@example.org", "http://example.org:", "example.org:/path"
+]) {
+  check(input, "")
+  if(isWebUrl(input)) __fail("Accepted invalid URL #{input}")
+}
+if(isWebUrl("example.org") || isWebUrl("Klassic")) __fail("Expected an absolute URL")
+println("Address tests passed")

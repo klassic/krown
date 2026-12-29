@@ -1,0 +1,29 @@
+module bookmarks
+
+import std.file.{replaceFile}
+import std.json.{encode, decode}
+import address.{isWebUrl}
+
+record Bookmark { title: String; url: String }
+
+def readBookmarks(path: String): List<Bookmark> = {
+  if(!FileOutput#exists(path)) [] else {
+    val entries: List<Bookmark> = decode(FileInput#readAll(path))
+    entries.filter((entry) => isWebUrl(entry.url))
+  }
+}
+
+def hasBookmark(entries: List<Bookmark>, url: String): Boolean =
+  entries.any((entry) => entry.url == url)
+
+// Read again on each edit so bookmarks from another window are preserved.
+def toggleBookmark(path: String, item: Bookmark): List<Bookmark> = {
+  val current = readBookmarks(path)
+  if(!isWebUrl(item.url)) current else {
+    val next = if(hasBookmark(current, item.url))
+      current.filter((entry) => entry.url != item.url)
+    else cons(item)(current)
+    replaceFile(path, encode(next))
+    next
+  }
+}

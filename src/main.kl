@@ -1,0 +1,382 @@
+import std.gui
+import std.env.{getOrElse}
+import std.file.{append, temporaryDirectory}
+import std.result.{attempt}
+import std.bytes.{bytesOf}
+import std.encoding.{toBase64}
+import std.net.{listen}
+import std.http.{serveOn, respond}
+import engine
+import address
+import bookmarks
+
+val testing = args() == ["--smoke-test"]
+val profile = if(testing) {
+  val dir = getOrElse("KROWN_TEST_DIR", "")
+  if(dir == "") temporaryDirectory() else dir
+} else getOrElse("LOCALAPPDATA", Dir#home()) + "\\Krown"
+val bookmarkFile = profile + "/bookmarks.json"
+val homeHtml = FileInput#embedded("assets/start.html")
+// NavigateToString raises NavigationStarting with this data URL and then
+// reports about:blank as its source. Allow only the bundled document.
+val homeUri = "data:text/html;charset=utf-8;base64," + toBase64(bytesOf(homeHtml))
+val newTitle = "新しいタブ"
+val accent = "#146579"
+
+// A document owns its toolbar and one WebView2 canvas. Document order can
+// change by dragging, so events are routed by canvas id, never tab index.
+record Tab {
+  sheet: Widget
+  field: Widget
+  back: Widget
+  forward: Widget
+  refresh: Widget
+  star: Widget
+  host: Widget
+  pending: String
+  url: String = ""
+  ready: Boolean = false
+  loading: Boolean = false
+  completed: Int = 0
+  editing: Boolean = false
+}
+
+mutable views: Map<Int, Tab> = %[]
+mutable saved: List<Bookmark> = []
+mutable recent: List<Bookmark> = []
+mutable closedUrls: List<String> = []
+mutable exiting = false
+setTheme("light")
+setAccent(accent)
+val win = window("Krown", 1220, 790).padding(0).spacing(0)
+if(!testing) rememberWindow(win, "Krown")
+val book = documents(win, (index) => activateTab())
+
+def forPage(sheet: Widget): Tab = {
+  foreach((id, tab) in views) if(tab.sheet.id == sheet.id) return tab
+  __fail("Cannot find an open page")
+}
+
+def currentTab(): Tab = forPage(pages(book)[selected(book)])
+def active(tab: Tab): Boolean = pages(book)[selected(book)].id == tab.sheet.id
+def update(tab: Tab): Unit = { views = Map#put(views, tab.host.id, tab) }
+def command(tab: Tab, action: String): Unit = webCommand(tab.host.id, action, "")
+def caption(tab: Tab): Unit = setText(win, text(tab.sheet) + "  —  Krown")
+
+def selectAddress(tab: Tab): Unit = {
+  focus(tab.field)
+  selectAll(tab.field)
+}
+
+def activateTab(): Unit = {
+  val tab = currentTab()
+  caption(tab)
+  if(tab.url == "") selectAddress(tab) else command(tab, "focus")
+}
+
+def exitBrowser(): Unit = if(!exiting) {
+  exiting = true
+  webShutdown()
+  close(win)
+}
+
+def closeTab(sheet: Widget): Unit = {
+  if(Map#size(views) == 1) exitBrowser() else {
+    val tab = forPage(sheet)
+    val id = tab.host.id
+    if(isWebUrl(tab.url)) closedUrls = cons(tab.url)(closedUrls.take(19))
+    webClose(id)
+    views = Map#remove(views, id)
+    remove(sheet)
+    activateTab()
+  }
+}
+
+def openUrl(tab: Tab, url: String, keepInput: Boolean = false): Unit = {
+  if(!tab.ready) {
+    // Enter can arrive before the asynchronous environment is ready.
+    update(tab.copy(pending = url, editing = false))
+    setText(tab.field, url)
+  } else {
+    update(tab.copy(pending = "", editing = keepInput))
+    if(url == "") webCommand(tab.host.id, "html", homeHtml)
+    else webCommand(tab.host.id, "navigate", url)
+    if(!keepInput && active(tab)) {
+      if(url == "") selectAddress(tab) else command(tab, "focus")
+    }
+  }
+}
+
+def submit(tab: Tab): Unit = {
+  val input = trim(text(tab.field))
+  val url = destination(input)
+  if(url != "") openUrl(tab, url)
+  else if(input != "") {
+    messageBar(win, "アドレスを確認してください。HTTP と HTTPS に対応しています。", "warning", seconds = 4)
+    selectAddress(tab)
+  }
+}
+
+def refreshStar(tab: Tab): Unit = {
+  val marked = hasBookmark(saved, tab.url)
+  setEnabled(tab.star, isWebUrl(tab.url))
+  setColor(tab.star, if(marked) "#D57611" else "text")
+  setTooltip(tab.star, (if(marked) "ブックマークを削除" else "ブックマークに追加") + "  (Ctrl+D)")
+}
+
+def bookmark(tab: Tab): Unit = if(isWebUrl(tab.url)) {
+  val item = Bookmark { title = text(tab.sheet); url = tab.url }
+  attempt(() => toggleBookmark(bookmarkFile, item)) match {
+    case Ok(entries) => {
+      saved = entries
+      foreach((id, other) in views) refreshStar(other)
+    }
+    case Err(reason) => alertError(win, "ブックマークを保存できませんでした", reason)
+  }
+}
+
+def showLinks(anchor: Widget, title: String, entries: List<Bookmark>, empty: String): Unit = {
+  val panel = popup(anchor).padding(12).spacing(8)
+  label(panel, title).font(11, true)
+  if(entries.isEmpty()) {
+    label(panel, empty).color("muted")
+    ()
+  } else {
+    val items = entries.map((entry) => entry.title + "    " + entry.url)
+    val lines = listBox(panel, items, (i) => {
+      if(i >= 0 && i < entries.size()) {
+        close(panel)
+        openUrl(currentTab(), entries[i].url)
+      }
+    }).width(440).height(34 * min(entries.size(), 10) + 6)
+    setAccessibleName(lines, title)
+  }
+  show(panel)
+}
+
+def keyAction(key: String): Unit = {
+  val tab = currentTab()
+  key match {
+    case "Ctrl+T" => addTab("")
+    case "Ctrl+Shift+T" => if(!closedUrls.isEmpty()) {
+      val url = head(closedUrls)
+      closedUrls = tail(closedUrls)
+      addTab(url)
+    }
+    case "Ctrl+W" => closeTab(tab.sheet)
+    case "Ctrl+L" => selectAddress(tab)
+    case "Ctrl+D" => bookmark(tab)
+    case "Alt+Left" => command(tab, "back")
+    case "Alt+Right" => command(tab, "forward")
+    case "Alt+Home" => openUrl(tab, "")
+    case "Escape" => {
+      if(hasFocus(tab.field)) {
+        setText(tab.field, tab.url)
+        update(tab.copy(editing = false))
+        selectAll(tab.field)
+      } else command(tab, "stop")
+    }
+    case "F5" | "Ctrl+R" => command(tab, "reload")
+    case "Ctrl+Tab" | "Ctrl+Shift+Tab" => {
+      val count = Map#size(views)
+      val delta = if(key == "Ctrl+Tab") 1 else -1
+      select(book, (selected(book) + count + delta) % count)
+      activateTab()
+    }
+    case _ => ()
+  }
+}
+
+def tool(bar: Widget, icon: String, title: String): Widget =
+  button(bar, "").icon(icon).flat().width(34).height(34).tooltip(title)
+
+def addTab(url: String): Unit = {
+  val sheet = page(book, "読み込み中…").padding(0).spacing(0).icon("home")
+  val bar = row(sheet).padding(8).spacing(4)
+  val back = tool(bar, "back", "戻る  (Alt+←)").enabled(false)
+  val forward = tool(bar, "forward", "進む  (Alt+→)").enabled(false)
+  val refresh = tool(bar, "refresh", "再読み込み  (F5)")
+  val home = tool(bar, "home", "ホーム  (Alt+Home)")
+  val field = textField(bar, url).grow().height(34).minWidth(180).font(11, false)
+  setPlaceholder(field, "URL を入力、または DuckDuckGo で検索")
+  setAccessibleName(field, "アドレスと検索  (Ctrl+L)")
+  setLimit(field, 32768)
+  val go = tool(bar, "right", "移動  (Enter)").color(accent)
+  val star = tool(bar, "star", "ブックマークに追加  (Ctrl+D)").enabled(false)
+  val favorites = tool(bar, "folder", "ブックマーク")
+  val history = tool(bar, "clock", "このセッションの履歴")
+  val host = canvas(sheet, 400, 230).grow()
+  clear(host, "card")
+  drawText(host, 26, 24, "読み込み中…", 11, "muted")
+  setAccessibleName(host, "Web ページ")
+  val id = host.id
+  update(Tab { sheet; field; back; forward; refresh; star; host; pending = url })
+  onClick(back, () => command(views[id], "back"))
+  onClick(forward, () => command(views[id], "forward"))
+  onClick(refresh, () => command(views[id], if(views[id].loading) "stop" else "reload"))
+  onClick(home, () => openUrl(views[id], ""))
+  onClick(star, () => bookmark(views[id]))
+  onClick(favorites, () => showLinks(favorites, "ブックマーク", saved, "☆ または Ctrl+D でページを追加できます"))
+  onClick(history, () => showLinks(history, "このセッションの履歴", recent, "履歴はまだありません"))
+  onClick(go, () => submit(views[id]))
+  onEnter(field, () => submit(views[id]))
+  onEdit(field, (input) => update(views[id].copy(editing = true)))
+  onFocus(field, (focused) => {
+    // hasFocus also remembers the field while another application is active.
+    if(!focused && views[id].editing && !hasFocus(field) && !hasFocus(go)) {
+      setText(field, views[id].url)
+      update(views[id].copy(editing = false))
+    }
+  })
+  showPage(sheet)
+  webCreate(id)
+  activateTab()
+}
+
+def reportFailure(reason: String): Unit = {
+  if(testing) {
+    append(profile + "/test.log", "FAILED: " + reason + "\n")
+    Process#exit(1)
+  } else {
+    alertError(win, "WebView2 を起動できませんでした", reason + "\nMicrosoft Edge WebView2 Runtime を確認してください。")
+    exitBrowser()
+  }
+}
+
+def receive(tab: Tab, kind: String, value: String): Unit = {
+  kind match {
+    case "ready" => openUrl(tab.copy(ready = true), tab.pending, tab.editing)
+    case "source" => {
+      val url = if(value == "about:blank") "" else value
+      val next = tab.copy(url = url)
+      update(next)
+      if(!tab.editing) setText(tab.field, url)
+      setIcon(tab.sheet, if(url == "") "home" else "link")
+      refreshStar(next)
+    }
+    case "title" => {
+      val title = if(value == "") (if(tab.url == "") newTitle else tab.url) else value
+      setText(tab.sheet, substring(title, 0, min(length(title), 160)))
+      if(active(tab)) caption(tab)
+    }
+    case "back" => setEnabled(tab.back, value == "1")
+    case "forward" => setEnabled(tab.forward, value == "1")
+    case "loading" => {
+      val busy = value == "1"
+      update(tab.copy(loading = busy, completed = tab.completed + (if(busy) 0 else 1)))
+      setIcon(tab.refresh, if(busy) "close" else "refresh")
+      setTooltip(tab.refresh, if(busy) "読み込みを中止" else "再読み込み  (F5)")
+      // Downloads and cancelled loads may finish without a SourceChanged.
+      if(!busy && !tab.editing && text(tab.field) != tab.url) setText(tab.field, tab.url)
+      if(!busy && isWebUrl(tab.url)) {
+        val item = Bookmark { title = text(tab.sheet); url = tab.url }
+        recent = cons(item)(recent.filter((entry) => entry.url != tab.url).take(99))
+      }
+    }
+    case "popup" => if(isWebUrl(value)) addTab(value)
+    case "blocked" | "rejected" => {
+      if(!tab.editing) setText(tab.field, tab.url)
+      if(active(tab)) {
+        val reason = if(kind == "blocked") "この種類のリンクは開けません。" else "ページを開けませんでした。アドレスを確認してください。"
+        messageBar(win, reason, "warning", seconds = 4)
+        ()
+      }
+    }
+    case "key" => if(active(tab)) keyAction(value)
+    case _ => ()
+  }
+}
+
+def pollEngine(): Unit = {
+  mutable id = webEvent()
+  while(!exiting && id != 0) {
+    val kind = webKind()
+    val value = webValue()
+    if(testing) append(profile + "/test.log", "#{id} #{kind} #{value}\n")
+    if(kind == "error") reportFailure(value)
+    else if(Map#containsKey(views, id)) receive(views[id], kind, value)
+    id = webEvent()
+  }
+}
+
+Dir#mkdirs(profile)
+if(testing) onFailure(reportFailure)
+onClose(win, exitBrowser)
+onClosePage(book, closeTab)
+onNewPage(book, () => addTab(""))
+foreach(key in ["Ctrl+L", "Ctrl+T", "Ctrl+Shift+T", "Ctrl+W", "Ctrl+D", "Ctrl+R", "Alt+Left", "Alt+Right", "Alt+Home", "F5", "Escape"]) {
+  shortcut(win, key, () => keyAction(key))
+}
+attempt(() => readBookmarks(bookmarkFile)) match {
+  case Ok(entries) => saved = entries
+  case Err(reason) => alertError(win, "ブックマークを読み込めませんでした", reason)
+}
+webInit(profile + "\\WebView2", homeUri)
+val initial = if(testing || args().isEmpty()) "" else destination(join(args(), " "))
+addTab(initial)
+every(win, 32, pollEngine)
+if(testing) {
+  attempt(smokeTest) match {
+    case Ok(_) => exitBrowser()
+    case Err(reason) => reportFailure(reason)
+  }
+} else run()
+
+// The same executable exercises the real GUI and renderer against loopback.
+// A timer keeps step(true) returning even if a navigation never completes.
+def waitFor(what: String, done: () => Boolean): Unit = {
+  val start = Time#nowMillis()
+  while(!done()) {
+    if(Time#nowMillis() - start > 15000L) __fail("Timeout waiting for " + what)
+    step(true)
+  }
+}
+
+def smokeTest(): Unit = {
+  val listener = listen(0)
+  val base = "http://127.0.0.1:#{listener.port}"
+  thread(() => serveOn(listener, (request) => {
+    val html = if(request.path == "/first")
+      "<script>document.title='一枚目';history.replaceState(null,'','/first#js')</script>"
+    else "<title>二枚目</title>"
+    respond(200, html, "text/html; charset=utf-8")
+  }, threads = 2))
+  show(win)
+  waitFor("start page", () => currentTab().completed > 0 && text(win).startsWith(newTitle))
+  val first = currentTab()
+  setText(first.field, base + "/first")
+  pressKey(first.field, "Enter")
+  waitFor("JavaScript and URL change", () => text(first.sheet) == "一枚目" && text(first.field) == base + "/first#js" && !currentTab().loading)
+  click(first.star)
+  step(false)
+  assert(hasBookmark(readBookmarks(bookmarkFile), base + "/first#js"))
+  setText(first.field, base + "/second")
+  pressKey(first.field, "Enter")
+  waitFor("second page", () => text(first.sheet) == "二枚目" && isEnabled(first.back) && !currentTab().loading)
+  click(first.back)
+  waitFor("back", () => text(first.sheet) == "一枚目" && isEnabled(first.forward) && !currentTab().loading)
+  click(first.forward)
+  waitFor("forward", () => text(first.sheet) == "二枚目" && !currentTab().loading)
+  val previous = currentTab().completed
+  click(first.refresh)
+  waitFor("reload", () => currentTab().completed > previous)
+  pressKey(win, "Alt+Home")
+  waitFor("home", () => text(first.sheet) == newTitle && text(first.field) == "" && !currentTab().loading)
+  click(first.back)
+  waitFor("back from home", () => text(first.sheet) == "二枚目" && !currentTab().loading)
+  pressKey(win, "Ctrl+T")
+  waitFor("new tab", () => Map#size(views) == 2 && currentTab().completed > 0)
+  assert(currentTab().url == "")
+  setWindowSize(win, 840, 620)
+  pressKey(win, "Ctrl+Tab")
+  waitFor("tab switch", () => active(first))
+  assert(text(first.field) == base + "/second")
+  pressKey(win, "Ctrl+W")
+  waitFor("close tab", () => Map#size(views) == 1)
+  assert(currentTab().url == "")
+  pressKey(win, "Ctrl+Shift+T")
+  waitFor("reopen closed tab", () => Map#size(views) == 2 && currentTab().url == base + "/second" && currentTab().completed > 0)
+  assert(text(currentTab().sheet) == "二枚目")
+  listener.close()
+  append(profile + "/test.log", "PASS\n")
+}

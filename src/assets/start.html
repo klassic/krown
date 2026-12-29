@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>新しいタブ</title>
+<style>
+  * { box-sizing: border-box }
+  body {
+    --ink: #10364b;
+    margin: 0;
+    color: var(--ink);
+    background: linear-gradient(#d4e9ed, #fff8e9 48%, #ffdaa9 78%);
+    font-family: "Segoe UI", "Yu Gothic UI", sans-serif;
+    min-height: 100vh;
+    position: relative;
+    display: grid;
+    justify-items: center;
+    overflow-x: hidden;
+  }
+  .lake { width: 100%; height: 100%; position: absolute; inset: 0; z-index: -1 }
+  main { margin: clamp(34px, 17vh, 260px) 0 0; width: min(82vw, 584px) }
+  h1 {
+    font: 600 clamp(52px, 9.6vh, 82px)/1 Georgia, serif;
+    display: flex; align-items: center; justify-content: center; gap: .2em;
+    margin: 0 0 .5em; letter-spacing: -.047em;
+  }
+  h1 svg { width: .88em; margin-top: -.02em }
+  form {
+    display: flex; align-items: center; background: #fff; gap: 14px;
+    padding: 8px 9px 8px 21px; border-radius: 32px;
+    box-shadow: 0 10px 28px #112c4712, 0 2px 5px #112c4712, 0 0 0 1px #1837400f;
+  }
+  form:focus-within { outline: 2px solid #347886 }
+  form > svg { color: #5d7481; width: 21px }
+  input { flex: 1; min-width: 0; font: inherit; outline: 0; border: 0; color: inherit }
+  input::placeholder { color: #6c7d86 }
+  button {
+    border: 0; width: 40px; height: 40px; background: var(--ink); color: white;
+    display: grid; place-items: center; border-radius: 50%; cursor: pointer;
+  }
+  button:hover { background: #146579 }
+  nav { display: flex; gap: 8px; margin: 24px auto; max-width: 480px; justify-content: space-between }
+  a {
+    text-decoration: none; color: inherit; font: 600 13px "Segoe UI", sans-serif;
+    display: grid; justify-items: center; gap: 9px; width: 88px; padding: 8px 0; border-radius: 14px;
+  }
+  a span {
+    border-radius: 16px; width: 48px; height: 48px; display: grid; place-items: center;
+    background: #ffffffd9; box-shadow: 0 2px 5px #202b3a0d, 0 0 0 1px #20344b09;
+  }
+  a:hover, a:focus-visible { background: #ffffff70 }
+  a:hover span { background: white }
+  .wiki { font: 29px Georgia,serif; color: #121e28 }
+  .kl { font: italic bold 28px Georgia, serif; color: #126e78 }
+  @media(max-height:570px) {
+    main { margin-top: 8vh }
+    h1 { font-size: 46px; margin-bottom: 20px }
+    nav { margin-top: 10px }
+  }
+  @media(max-width:760px), (max-height:480px) {
+    a { background: #fff9; font-size: 12px }
+    main { width: min(94vw, 520px); margin-bottom: 110px }
+  }
+</style>
+<main>
+  <h1><svg viewBox="0 0 100 100" aria-hidden="true">
+    <path fill="currentColor" d="M2 25 28 50 50 23 72 50 98 25 87 71H13ZM13 79H87V89H13Z"/>
+    <circle cx="50" cy="10" r="8" fill="#f1844c"/>
+  </svg>Krown</h1>
+  <form action="https://duckduckgo.com/" role="search">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+      <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
+    </svg>
+    <input name="q" placeholder="DuckDuckGo で検索" aria-label="DuckDuckGo で検索" autocomplete="off" required>
+    <button aria-label="検索"><svg width="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 12h16m-7-7 7 7-7 7"/>
+    </svg></button>
+  </form>
+  <nav aria-label="ショートカット">
+    <a href="https://www.google.com/"><span><svg width="26" viewBox="0 0 32 32" fill="none" stroke-width="5.5">
+      <path stroke="#4285f4" d="M16 16h12q.4 6-4 9.5"/><path stroke="#34a853" d="M24 25.5A12.5 12.5 0 0 1 5 22"/>
+      <path stroke="#fbbc05" d="M5 22a12.5 12.5 0 0 1 0-12"/><path stroke="#ea4335" d="M5 10a12.5 12.5 0 0 1 19.5-3"/>
+    </svg></span>Google</a>
+    <a href="https://www.youtube.com/"><span><svg width="28" viewBox="0 0 32 24">
+      <rect y="1" width="32" height="22" rx="6" fill="#f32628"/><path d="M13 7 22 12 13 17Z" fill="white"/>
+    </svg></span>YouTube</a>
+    <a href="https://ja.wikipedia.org/"><span class="wiki">W</span>Wikipedia</a>
+    <a href="https://github.com/"><span><svg width="28" viewBox="0 0 32 32">
+      <circle cx="16" cy="16" r="15" fill="#172331"/>
+      <path fill="white" d="M12 31v-4q-5 1-6-3l-2-2q2-1 4 2 2 2 4 1l1-2q-9-1-6-11L7 7q2 0 5 2 4-1 8 0 3-2 5-2l0 5q4 10-6 11l1 3v5Z"/>
+    </svg></span>GitHub</a>
+    <a href="https://github.com/klassic/klassic"><span class="kl">K</span>Klassic</a>
+  </nav>
+</main>
+<!-- The landscape is drawn locally. No network requests are needed on startup. -->
+<svg class="lake" viewBox="0 0 1440 850" preserveAspectRatio="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#ffe5bd"/><stop offset=".24" stop-color="#bdd6ce"/>
+      <stop offset=".7" stop-color="#6ea5ad"/><stop offset="1" stop-color="#3a768b"/>
+    </linearGradient>
+    <linearGradient id="mountain" x2=".2" y2="1">
+      <stop stop-color="#739aa7"/><stop offset="1" stop-color="#e4dcbe"/>
+    </linearGradient>
+    <linearGradient id="orange" x2="0" y2="1">
+      <stop stop-color="#f88759"/><stop offset="1" stop-color="#ffba72"/>
+    </linearGradient>
+    <linearGradient id="woods" x2="0" y2="1">
+      <stop stop-color="#366677"/><stop offset="1" stop-color="#1a495a"/>
+    </linearGradient>
+    <path id="gull" d="M0 0Q11-2 18 6Q25-4 40-6Q25-6 18 2Q11-3 0 0" fill="#264353"/>
+    <g id="pine">
+      <path d="M-2 2 0-97 2 2Z"/>
+      <path d="M0-102 -6-78 -2-80 -11-65 -5-67 -14-53 -9-54 -17-39 -9-42 -21-25 -11-28 -22-13 -7-18 -13-10 -1-14 11-10 8-16 22-12 13-23 19-22 9-37 17-33 8-50 14-48 6-63 11-60 3-79 7-77Z"/>
+    </g>
+    <path id="cloud" d="M0 0q12-9 59-9 26-26 49-15 10-27 45-21 27 1 38 26 22-6 40 9l81 6 30 4Z"/>
+  </defs>
+  <circle id="sun" cx="1188" cy="424" r="81" fill="url(#orange)"/>
+  <g fill="#fffdf5" opacity=".8">
+    <use href="#cloud" transform="translate(-70 390) scale(1.1 .8)"/>
+    <use href="#cloud" transform="translate(1172 432) scale(1.1 .72)"/>
+    <use href="#cloud" transform="translate(1246 282) scale(1.35 .8)" opacity=".6"/>
+    <path d="M1004 456h177l-47 5H995ZM-20 409h265l-92 5H-20Z"/>
+  </g>
+  <g opacity=".85">
+    <use href="#gull" transform="translate(225 235) rotate(11)"/>
+    <use href="#gull" transform="translate(263 198) scale(.69) rotate(-9)"/>
+    <use href="#gull" transform="translate(300 230) scale(.47) rotate(20)"/>
+    <use href="#gull" transform="translate(1115 290) scale(.54)"/>
+    <use href="#gull" transform="translate(1073 311) scale(.36)"/>
+  </g>
+  <path fill="#e6c9a9" d="M0 644 389 546 489 570 540 560 605 590 638 581 681 591 730 562 768 551 820 577 911 568 997 542 1124 584 1200 540 1440 503V694H0Z"/>
+  <path fill="url(#mountain)" d="M0 497 97 527 177 491 233 454 286 415 305 418 329 414 362 440 392 461 433 486 501 521 569 547 618 559 688 587 797 611 878 641 894 671H0Z"/>
+  <path fill="#668c9b" opacity=".58" d="M0 500 122 537 233 454 286 415 299 437 210 539 282 480 227 560 342 459 300 566 374 496 355 550 490 613H0Z"/>
+  <path fill="#fff9e7" d="M171 495 233 454 286 415 305 418 329 414 362 440 392 461 433 486 501 521 405 485 370 464 386 487 337 453 360 503 323 460 333 490 310 451 294 489 295 459 268 489 282 455 236 496 254 468 203 500 227 476Z"/>
+  <path fill="#b7c9c7" d="M286 415 298 419 278 444 289 440 260 469 270 449 247 459ZM329 414 341 440 326 432 311 445Z"/>
+  <g fill="#fff9e7" opacity=".7">
+    <path d="m70 522 297-1-58 7H109Zm219 26h247l57 5H343Z"/>
+    <path d="M1150 510h258l-34 5h-252Z"/>
+  </g>
+  <path fill="#93adad" d="M0 513 88 502 133 520 190 542 222 535 296 575 363 586 415 607 514 602 601 625 688 612 787 636 846 617 918 585 981 552 1014 557 1076 522 1129 499 1148 504 1194 488 1266 519 1314 491 1395 444 1440 442V698H0Z"/>
+  <path fill="#7097a0" d="M0 519 101 551 172 550 240 580 284 609 385 623 441 648 532 634 615 653 718 646 820 653 888 637 970 603 1025 591 1071 565 1109 572 1192 547 1272 484 1325 480 1440 422V705H0Z"/>
+  <path fill="#487987" d="M1440 484 1370 510 1310 531 1266 529 1212 555 1158 591 1082 606 976 645 872 664 839 676H1440ZM0 567 162 579 248 598 324 633 446 652 507 672H0Z"/>
+  <path fill="url(#water)" d="M0 664H1440V850H0Z"/>
+  <g id="reflections"></g>
+  <path fill="url(#woods)" d="M0 425 135 533 275 609 460 670 645 699 629 708 0 706ZM1440 508 1370 571 1260 633 1130 667 999 677 980 684 1440 686Z"/>
+  <g id="ridges" fill="#285667"></g>
+  <path fill="#173e50" d="M0 592 130 671 261 717 344 730 433 751 411 755H0ZM1440 582 1330 640 1205 684 1104 700 1058 714H1440Z"/>
+  <g id="near" fill="#173e50"></g>
+  <g transform="translate(832 751)">
+    <path fill="#ffefd0" d="M0-76 -33-9 0-13Z"/>
+    <path fill="#e77042" d="M4-70Q27-43 27-14L4-13Z"/>
+    <path stroke="#1d4250" stroke-width="2" d="M2-79V-4"/>
+    <path fill="#152f40" d="M-40-8Q-25-4 39-8L30 1H-31Z"/>
+    <path fill="#d67248" opacity=".45" d="M6 5h20L8 10h15l-16 6 9 4-12 2Z"/>
+  </g>
+  <path fill="#092e41" d="M0 669 101 742 226 795 306 816 387 850H0ZM1440 640 1348 726 1281 755 1167 786 1102 821 1003 850H1440Z" stroke="#092e41" stroke-width="6"/>
+  <g id="front" fill="#092e41"></g>
+</svg>
+<script>
+  // Fixed seed makes the pine silhouettes and ripples stable between visits.
+  let seed = 53;
+  const rand = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  const byId = id => document.getElementById(id);
+  function grove(group, points, maximum) {
+    let trees = '';
+    for (let i = 1; i < points.length; i++) {
+      const [x, y] = points[i - 1], [end, next] = points[i];
+      for (let dx = 0; dx < Math.abs(end - x); dx += 2 + rand() * maximum * 5) {
+        const px = x + Math.sign(end - x) * dx;
+        const py = y + dx / Math.abs(end - x) * (next - y);
+        const size = maximum * (.22 + rand() * .86) * (1 - Math.min(px, 1440 - px) / 760);
+        trees += '<use href="#pine" transform="translate(' + px + ' ' + (py + 2) + ') scale(' + size + ')"/>';
+      }
+    }
+    byId(group).insertAdjacentHTML('beforeend', trees);
+  }
+  grove('ridges', [[0,425],[135,533],[275,609],[460,670],[645,699]], .27);
+  grove('ridges', [[1440,508],[1370,571],[1260,633],[1130,667],[999,677]], .28);
+  grove('near', [[0,592],[130,671],[261,717],[344,730],[433,751]], .84);
+  grove('near', [[1440,582],[1330,640],[1205,684],[1104,700],[1058,714]], .69);
+  grove('front', [[0,669],[101,742],[226,795],[306,816],[387,850]], 1.85);
+  grove('front', [[1440,640],[1348,726],[1281,755],[1167,786],[1102,821],[1003,850]], 1.7);
+  let ripples = '';
+  for (let i = 0; i < 420; i++) {
+    const x = 140 + rand() * 1180, y = 664 + rand() * 186;
+    const color = x > 915 && x < 1150 ? '#ffe2aa' : rand() > .4 ? '#fff7d9' : '#346078';
+    ripples += '<rect x="' + x + '" y="' + y + '" width="' + (4 + rand() * 60) +
+      '" height="' + (.5 + rand() * 1.6) + '" opacity="' + (.1 + rand() * .45) + '" fill="' + color + '"/>';
+  }
+  byId('reflections').innerHTML = ripples;
+  function fitSun() {
+    byId('sun').setAttribute('transform', 'translate(1188 424) scale(' +
+      Math.min(1.2, 1440 * innerHeight / (850 * innerWidth)) + ' 1) translate(-1188 -424)');
+  }
+  fitSun();
+  addEventListener('resize', fitSun);
+</script>
+</html>
