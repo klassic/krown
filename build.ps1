@@ -97,6 +97,7 @@ function New-KrownPackage {
         'Krown.exe' = "$out\Krown.exe"
         'KrownWeb.dll' = "$out\KrownWeb.dll"
         'README.md' = "$PSScriptRoot\README.md"
+        'README-ja.md' = "$PSScriptRoot\README-ja.md"
         'docs/Krown.jpg' = "$PSScriptRoot\docs\Krown.jpg"
         'LICENSE-Klassic.txt' = "$PSScriptRoot\LICENSE-Klassic.txt"
         'LICENSE-WebView2.txt' = "$sdk\LICENSE.txt"
