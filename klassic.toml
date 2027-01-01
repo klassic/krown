@@ -4,4 +4,4 @@ klassic = "0.17"
 main = "src/main.kl"
 directory = "src"
 windowed = true
-icon = "assets/krown.png"
+icon = "assets/pico/pico.png"

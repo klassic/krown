@@ -130,6 +130,8 @@ function New-KrownPackage {
         'krown-cli.exe' = "$out\krown-cli.exe"
         'README.md' = "$PSScriptRoot\README.md"
         'README-ja.md' = "$PSScriptRoot\README-ja.md"
+        # Keep the local README image small in both downloads.
+        'assets/pico/pico.png' = "$PSScriptRoot\src\assets\pico.png"
         'docs/Krown.jpg' = "$PSScriptRoot\docs\Krown.jpg"
         'docs/cli.md' = "$PSScriptRoot\docs\cli.md"
         'docs/cli-live-ja.md' = "$PSScriptRoot\docs\cli-live-ja.md"

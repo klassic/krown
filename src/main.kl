@@ -20,7 +20,9 @@ val profile = if(testing) {
 } else getOrElse("LOCALAPPDATA", Dir#home()) + "\\Krown"
 val bookmarkFile = profile + "/bookmarks.json"
 val historyFile = profile + "/history.json"
-val homeHtml = FileInput#embedded("assets/start.html")
+val pico = FileInput#embedded("assets/pico.png")
+val homeHtml = replaceAll(FileInput#embedded("assets/start.html"), "src=\"pico.png\"",
+  "src=\"data:image/png;base64," + toBase64(bytesOf(pico)) + "\"")
 // NavigateToString raises NavigationStarting with this data URL and then
 // reports about:blank as its source. Allow only the bundled document.
 val homeUri = "data:text/html;charset=utf-8;base64," + toBase64(bytesOf(homeHtml))
@@ -67,6 +69,7 @@ mutable exiting = false
 setTheme("light")
 setAccent(accent)
 val win = window("Krown", 1220, 790).padding(0).spacing(0)
+val homeIcon = embeddedPicture(pico)
 if(!testing) rememberWindow(win, "Krown")
 val book = documents(win, (index) => activateTab())
 
@@ -341,7 +344,7 @@ def transferBar(sheet: Widget): Transfer = {
 }
 
 def addTab(url: String): Unit = {
-  val sheet = page(book, "読み込み中…").padding(0).spacing(0).icon("home")
+  val sheet = page(book, "読み込み中…").padding(0).spacing(0).icon(homeIcon)
   val bar = row(sheet).padding(8).spacing(4)
   val back = tool(bar, "back", "戻る  (Alt+←)").enabled(false)
   val forward = tool(bar, "forward", "進む  (Alt+→)").enabled(false)
@@ -419,7 +422,7 @@ def receive(tab: Tab, kind: String, value: String): Unit = {
       val next = tab.copy(url = url)
       update(next)
       if(!tab.editing) setText(tab.field, url)
-      setIcon(tab.sheet, if(url == "") "home" else "link")
+      setIcon(tab.sheet, if(url == "") homeIcon else "link")
       refreshStar(next)
     }
     case "title" => {
@@ -567,6 +570,8 @@ def smokeTest(): Unit = {
   waitFor("start page", () => currentTab().completed > 0 && text(win).startsWith(newTitle))
   val first = currentTab()
   waitFor("home form", () => currentTab().homeSearch == encode(searchEndpoint("DuckDuckGo")))
+  webCommand(first.host.id, "homeSearch", "document.querySelector('h1 img').naturalWidth > 0")
+  waitFor("embedded Pico image", () => currentTab().homeSearch == "true")
   val prefs = makeSettings(win, settings, changeSettings)
   show(prefs.panel)
   choose(prefs.engines, 2)

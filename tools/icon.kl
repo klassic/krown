@@ -1,24 +1,6 @@
-// klassic tools/icon.kl
+// Run from the repository root with: klassic tools/icon.kl
+// Keep the new-tab image small. The HTML and its base64 data URL must
+// each fit through the native bridge's 128 KiB string buffer.
 import std.image
 
-val mark = newImage(256, 256)
-val frost = Pixel { red = 249; green = 249; blue = 239; alpha = 255 }
-val sun = Pixel { red = 255; green = 157; blue = 93; alpha = 255 }
-foreach(y in range(0, 256)) {
-  foreach(x in range(0, 256)) {
-    val u = (x - 128).absValue()
-    val dx = max(0, u - 68)
-    val dy = max(0, (y - 128).absValue() - 68)
-    if(dx * dx + dy * dy < 54 * 54) {
-      val light = (512 - x - y) / 9
-      mark.put(x, y, Pixel { red = 14; green = 44 + light; blue = 64 + light; alpha = 255 })
-    }
-    if(y >= 172 && y < 190 && u < 64 ||
-       y >= 78 && y < 159 && u * 4 < 414 - y &&
-       (y >= u * 5 / 4 + 77 || y >= 164 - u)) {
-      mark.put(x, y, frost)
-    }
-    if(u * u + (y - 53) * (y - 53) < 14 * 14) mark.put(x, y, sun)
-  }
-}
-writeImage("assets/krown.png", mark)
+writeImage("src/assets/pico.png", readImage("assets/pico/pico.png").fit(192, 192))

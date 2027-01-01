@@ -1,4 +1,4 @@
-# Krown
+# <img src="assets/pico/pico.png" width="52" height="52" align="center" alt="Pico"> Krown
 
 <table>
   <tr>
