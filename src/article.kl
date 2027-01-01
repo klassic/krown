@@ -1,0 +1,413 @@
+module article
+
+import std.array
+import std.result.{attempt, unwrapOr}
+import std.string.{fromCodePoint}
+import std.url.{parseUrl}
+
+// Offsets count Unicode characters in the extracted text, starting at zero.
+export record Heading { level: Int; text: String; offset: Int }
+export record Link { title: String; url: String }
+export record Passage { heading: String; text: String; offset: Int }
+export record Article { title: String; text: String; headings: List<Heading>; links: List<Link>; error: String }
+
+val entities = %[
+  "amp": "&", "lt": "<", "gt": ">", "apos": "'", "quot": "\"", "AMP": "&", "LT": "<", "GT": ">", "QUOT": "\"",
+  "nbsp": " ", "ensp": " ", "emsp": " ", "thinsp": " ", "shy": "", "zwnj": "\u200c", "zwj": "\u200d",
+  "ndash": "–", "mdash": "—", "hellip": "…", "middot": "·", "bull": "•", "copy": "©", "reg": "®", "trade": "™",
+  "lsquo": "‘", "rsquo": "’", "ldquo": "“", "rdquo": "”", "laquo": "«", "raquo": "»", "lsaquo": "‹", "rsaquo": "›",
+  "pound": "£", "yen": "¥", "euro": "€", "cent": "¢", "sect": "§", "deg": "°", "micro": "µ", "times": "×",
+  "divide": "÷", "plusmn": "±", "minus": "−", "ne": "≠", "le": "≤", "ge": "≥", "larr": "←", "rarr": "→",
+  "uarr": "↑", "darr": "↓", "harr": "↔", "eacute": "é", "auml": "ä", "uuml": "ü", "ouml": "ö", "szlig": "ß"
+]
+
+def entity(name: String): String = {
+  val literal = "&" + name + ";"
+  if(!startsWith(name, "#")) return Map#getOrElse(entities, name, literal)
+  val base = if(startsWith(name, "#x") || startsWith(name, "#X")) 16 else 10
+  mutable i = if(base == 16) 2 else 1
+  if(i >= String#byteLength(name)) return literal
+  mutable code = 0
+  while(i < String#byteLength(name)) {
+    val b = String#byteAt(name, i)
+    val digit = if(b >= 48 && b <= 57) b - 48 else if(b >= 65 && b <= 70) b - 55 else if(b >= 97 && b <= 102) b - 87 else 16
+    if(digit >= base) return literal
+    code = code * base + digit
+    if(code > 1114111) return "�"
+    i += 1
+  }
+  if(code == 0) "�" else fromCodePoint(code)
+}
+
+def letter(c: Int): Boolean = c >= 65 && c <= 90 || c >= 97 && c <= 122
+
+// One pass, so &amp;lt; stays &lt;. Preserve unfamiliar names as written.
+export def decodeEntities(text: String): String = {
+  mutable i = String#byteIndexOf(text, "&")
+  if(i < 0) return text
+  val n = String#byteLength(text)
+  val parts: Array<String> = Array#empty()
+  mutable start = 0
+  while(i < n) {
+    if(String#byteAt(text, i) != 38) { i += 1; continue }
+    val at = i
+    i += 1
+    while(i < n && i - at <= 32) {
+      val c = String#byteAt(text, i)
+      if(!letter(c) && !(48 <= c && c <= 57) && c != 35) break
+      i += 1
+    }
+    if(i < n && String#byteAt(text, i) == 59) {
+      parts.push(String#byteSlice(text, start, at))
+      parts.push(entity(String#byteSlice(text, at + 1, i)))
+      i += 1
+      start = i
+    }
+  }
+  parts.push(String#byteSlice(text, start, n))
+  parts.join("")
+}
+
+def compact(text: String): String = {
+  val parts: Array<String> = Array#empty()
+  val n = String#byteLength(text)
+  mutable i = 0
+  while(i < n) {
+    while(i < n && String#byteAt(text, i) <= 32) i += 1
+    val start = i
+    while(i < n && String#byteAt(text, i) > 32) i += 1
+    if(i > start) parts.push(String#byteSlice(text, start, i))
+  }
+  parts.join(" ")
+}
+
+def at(text: String, pos: Int): Int =
+  if(pos < String#byteLength(text)) String#byteAt(text, pos) else -1
+
+// Read just the attributes relevant to content. In particular a '>' inside a
+// quoted attribute is data. The scanner never recursively descends into markup.
+record HtmlTag {
+  name: String; end: Int; closing: Boolean = false; hidden: Boolean = false
+  href: String = ""; alt: String = ""; kind: String = ""
+}
+
+// Match whole class names only. "navigation-guide" can be an article.
+val chrome = ["nav", "navbar", "navigation", "sidebar", "menu", "breadcrumb", "breadcrumbs",
+  "footer", "site-header", "site-footer", "skip-link", "advertisement", "ads", "cookie-banner", "cookie-consent", "social-share",
+  "headerlink", "anchor-link", "mw-portlet", "mw-editsection", "navbox", "catlinks", "vector-body-before-content"]
+
+def boilerplate(name: String, value: String): Boolean = {
+  // Layout classes on a document root describe what the page contains.
+  // Only explicit visibility attributes should hide the whole article.
+  if(name == "html" || name == "body" || name == "main" || name == "article") return false
+  foreach(token in split(compact(toLowerCase(value)), " ")) {
+    if(chrome.contains(token)) return true
+  }
+  false
+}
+
+def tagAt(s: String, start: Int): HtmlTag = {
+  val n = String#byteLength(s)
+  val closing = at(s, start + 1) == 47
+  val first = start + (if(closing) 2 else 1)
+  mutable i = first
+  while(i < n && at(s, i) > 32 && at(s, i) != 47 && at(s, i) != 62) i += 1
+  val name = toLowerCase(String#byteSlice(s, first, i))
+  mutable hidden = false
+  mutable href = ""
+  mutable alt = ""
+  mutable kind = ""
+  while(i < n && at(s, i) != 62) {
+    if(at(s, i) <= 32 || at(s, i) == 47 || at(s, i) == 61) { i += 1; continue }
+    val keyAt = i
+    while(i < n && at(s, i) > 32 && at(s, i) != 47 && at(s, i) != 61 && at(s, i) != 62) i += 1
+    val key = toLowerCase(String#byteSlice(s, keyAt, i))
+    if(key == "hidden") hidden = true
+    while(i < n && at(s, i) <= 32) i += 1
+    if(at(s, i) != 61) continue
+    i += 1
+    while(i < n && at(s, i) <= 32) i += 1
+    val quote = at(s, i)
+    val quoted = quote == 34 || quote == 39
+    if(quoted) i += 1
+    val from = i
+    if(quoted) {
+      while(i < n && at(s, i) != quote) i += 1
+    } else {
+      while(i < n && at(s, i) > 32 && at(s, i) != 62) i += 1
+    }
+    val end = i
+    if(quoted && i < n) i += 1
+    if(end - from > 8192) continue
+    val value = String#byteSlice(s, from, end)
+    if(key == "href") href = trim(decodeEntities(value))
+    else if(key == "alt") alt = decodeEntities(value)
+    else if(key == "type") kind = toLowerCase(value)
+    else if(key == "role" && ["navigation", "banner", "contentinfo", "complementary", "search", "dialog"].contains(toLowerCase(value))) hidden = true
+    else if(key == "aria-hidden" && toLowerCase(value) == "true") hidden = true
+    else if((key == "class" || key == "id") && boilerplate(name, value)) hidden = true
+    else if(key == "style") {
+      val css = replaceAll(toLowerCase(value), " ", "")
+      if(contains(css, "display:none") || contains(css, "visibility:hidden")) hidden = true
+    }
+  }
+  HtmlTag { name; end = min(i + 1, n); closing; hidden; href; alt; kind }
+}
+
+// Comments and raw-text elements can contain arbitrary '<' and '>' characters.
+// Search for the actual terminator without copying the remaining document.
+def endOfRaw(source: String, from: Int, name: String): Int = {
+  val n = String#byteLength(source)
+  val token = if(name == "!") "-->" else "</" + name
+  val size = String#byteLength(token)
+  mutable i = from
+  while(i + size <= n) {
+    mutable j = 0
+    while(j < size) {
+      val c = String#byteAt(source, i + j)
+      if((if(c >= 65 && c <= 90) c + 32 else c) != String#byteAt(token, j)) break
+      j += 1
+    }
+    if(j == size && (name == "!" || at(source, i + j) <= 32 || at(source, i + j) == 62)) return i
+    i += 1
+  }
+  n
+}
+
+def absolute(base: String, href: String): String = {
+  if(href == "" || contains(href, "\\")) return ""
+  unwrapOr(attempt(() => {
+    val target = parseUrl(base).resolve(replaceAll(href, " ", "%20"))
+    if((target.scheme == "https" || target.scheme == "http") && target.host != "" && target.user == "") target.text() else ""
+  }), "")
+}
+
+record HtmlBlock { text: String; kind: String }
+record HtmlBody { blocks: Array<HtmlBlock>; links: Array<Link> }
+
+def finishLink(body: HtmlBody, href: String, anchor: Array<String>): Unit = {
+  if(href != "" && body.links.size() < 512) {
+    val label = compact(anchor.join(""))
+    body.links.push(Link { title = if(label == "") href else substring(label, 0, min(length(label), 240)); url = href })
+  }
+  anchor.clear()
+}
+
+def finishBlock(body: HtmlBody, parts: Array<String>, kind: String, prefix: String): Unit = {
+  if(parts.isEmpty()) return ()
+  val raw = parts.join("")
+  parts.clear()
+  val text = if(kind == "pre") raw else compact(raw)
+  if(text != "") body.blocks.push(HtmlBlock { text = prefix + text; kind })
+}
+
+def headingLevel(name: String): Int =
+  if(String#byteLength(name) == 2 && at(name, 0) == 104 && at(name, 1) >= 49 && at(name, 1) <= 54) at(name, 1) - 48 else 0
+
+val breaks = ["p", "div", "section", "article", "main", "header", "blockquote", "figure", "figcaption",
+  "pre", "li", "ul", "ol", "dl", "dt", "dd", "tr", "table", "hr", "br", "address", "details", "summary"]
+val ignored = ["nav", "aside", "footer", "template", "svg", "canvas", "button", "select", "dialog", "audio", "video"]
+val voidTags = ["br", "hr", "input", "img", "meta", "link", "area", "base", "wbr", "embed", "col", "source", "param", "track"]
+
+def javascriptNotice(text: String): Boolean =
+  contains(text, "enable javascript") || contains(text, "javascript is required") ||
+  contains(text, "requires javascript") || contains(text, "javascriptを有効") || contains(text, "javascript を有効")
+
+// Only classify a visible notice when it stands alone, possibly below a
+// heading. Documentation often explains these same messages in prose.
+def contentError(body: HtmlBody, text: String, title: String, scripts: Boolean,
+  jsNotice: Boolean, password: Boolean): String = {
+  val empty = trim(text) == ""
+  if(!empty && length(text) >= 500) return ""
+  val blocks = body.blocks
+  val message = if(blocks.size() == 2 && headingLevel(blocks[0].kind) > 0) blocks[1].text else text
+  val raw = toLowerCase(compact(message))
+  val prompt = if(endsWith(raw, ".") || endsWith(raw, "。") || endsWith(raw, "!")) substring(raw, 0, length(raw) - 1) else raw
+  if(["just a moment...", "access denied"].contains(toLowerCase(title)) ||
+      ["verify you are human", "verify that you are human", "please verify you are human"].contains(prompt)) return "restricted"
+  if(password || ["sign in to continue", "please sign in to continue", "login required", "log in to continue",
+    "ログインが必要", "ログインが必要です", "ログインしてください"].contains(prompt)) return "authentication"
+  if((scripts || jsNotice) && (empty || ["loading", "loading...", "loading…", "読み込み中…", "読み込み中..."].contains(raw)))
+    return "requires_javascript"
+  if(["enable javascript", "please enable javascript", "javascript is required", "please enable javascript to continue",
+    "enable javascript to continue", "you need to enable javascript to run this app", "this site requires javascript",
+    "javascriptを有効にしてください", "javascript を有効にしてください"].contains(prompt)) return "requires_javascript"
+  if(empty) "no_content" else ""
+}
+
+// A heading may be repeated in every excerpt. Limit only its metadata copy,
+// leaving its full content in the text so offsets remain exact.
+def labelText(text: String): String =
+  if(String#byteLength(text) <= 1024) text else substring(text, 0, min(1024, length(text)))
+
+def assemble(body: HtmlBody, title: String, scripts: Boolean, jsNotice: Boolean, password: Boolean): Article = {
+  val lines: Array<String> = Array#empty()
+  val headings: Array<Heading> = Array#empty()
+  mutable previous = ""
+  mutable offset = 0
+  foreach(block in body.blocks) {
+    val level = headingLevel(block.kind)
+    if(offset > 0) {
+      val gap = if(block.kind == "br" || (block.kind == "li" && previous == "li")) "\n" else "\n\n"
+      lines.push(gap)
+      offset += length(gap)
+    }
+    if(level > 0) {
+      headings.push(Heading { level; text = labelText(block.text); offset })
+    }
+    lines.push(block.text)
+    offset += length(block.text)
+    previous = block.kind
+  }
+  val text = lines.join("")
+  val name = if(title != "" || headings.isEmpty()) labelText(title) else headings[0].text
+  val error = contentError(body, text, name, scripts, jsNotice, password)
+  val links: Array<Link> = Array#empty()
+  mutable seen: Set<String> = %()
+  foreach(link in body.links) {
+    if(!Set#contains(seen, link.url)) {
+      seen = Set#add(seen, link.url)
+      links.push(link)
+    }
+  }
+  Article { title = name; text; headings = headings.toList(); links = links.toList(); error }
+}
+
+export def extractArticle(html: String, url: String, plain: Boolean): Article = {
+  val source = replaceAll(replaceAll(html, "\r\n", "\n"), "\r", "\n")
+  if(plain) return Article { title = ""; text = source; headings = []; links = []; error = if(trim(source) == "") "no_content" else "" }
+  val n = String#byteLength(source)
+  val page = HtmlBody { blocks = Array#empty(); links = Array#empty() }
+  val main = HtmlBody { blocks = Array#empty(); links = Array#empty() }
+  mutable body = page
+  mutable region = ""
+  mutable ignoredName = ""
+  mutable ignoredDepth = 0
+  mutable title = ""
+  mutable scripts = false
+  mutable jsNotice = false
+  mutable pagePassword = false
+  mutable mainPassword = false
+  val parts: Array<String> = Array#empty()
+  val lists: Array<Int> = Array#empty()
+  mutable kind = ""
+  mutable prefix = ""
+  mutable base = url
+  mutable href = ""
+  val anchor: Array<String> = Array#empty()
+  mutable i = 0
+  while(i < n) {
+    val start = i
+    val next = at(source, i + 1)
+    if(at(source, i) != 60 || !(letter(next) || next == 47 || next == 33 || next == 63)) {
+      i += 1
+      while(i < n && String#byteAt(source, i) != 60) i += 1
+      if(ignoredDepth == 0) {
+        val value = decodeEntities(String#byteSlice(source, start, i))
+        parts.push(value)
+        if(href != "") anchor.push(value)
+      }
+      continue
+    }
+    if(next == 33 && at(source, i + 2) == 45 && at(source, i + 3) == 45) {
+      i = endOfRaw(source, i + 4, "!") + 3
+      continue
+    }
+    val tag = tagAt(source, i)
+    val name = tag.name
+    i = tag.end
+    if(!tag.closing && at(source, i - 2) == 47 && !voidTags.contains(name)) continue
+    if(!tag.closing && (name == "script" || name == "style" || name == "title" ||
+      name == "noscript" || name == "iframe" || name == "textarea")) {
+      val end = endOfRaw(source, i, name)
+      if(ignoredDepth == 0) {
+        if(name == "title" && title == "") title = compact(decodeEntities(String#byteSlice(source, i, end)))
+        else if(name == "noscript" && javascriptNotice(toLowerCase(String#byteSlice(source, i, end)))) jsNotice = true
+        else if(name == "script" && (tag.kind == "" || tag.kind == "module" || contains(tag.kind, "javascript"))) scripts = true
+      }
+      i = if(end == n) end else tagAt(source, end).end
+      continue
+    }
+    if(ignoredDepth > 0) {
+      if(name == ignoredName) ignoredDepth += (if(tag.closing) -1 else 1)
+      continue
+    }
+    if(!tag.closing && (tag.hidden || ignored.contains(name) || (name == "header" && region == ""))) {
+      if(!voidTags.contains(name)) { ignoredName = name; ignoredDepth = 1 }
+      continue
+    }
+    if(name == "input" && tag.kind == "password") {
+      if(region == "") pagePassword = true else mainPassword = true
+    }
+    if(name == "base" && tag.href != "" && base == url) {
+      val target = absolute(url, tag.href)
+      if(target != "") base = target
+    } else if(name == "a" && url != "") {
+      finishLink(body, href, anchor)
+      href = if(tag.closing || body.links.size() >= 512) "" else absolute(base, tag.href)
+    } else if(name == "img" && tag.alt != "") {
+      parts.push(tag.alt)
+      if(href != "") anchor.push(tag.alt)
+    } else if(kind == "pre" && name != "pre") {
+      if(name == "br") parts.push("\n")
+    } else if(name == "th" || name == "td") {
+      if(tag.closing) parts.push(" ")
+    } else if(breaks.contains(name) || headingLevel(name) > 0) {
+      if(href != "") anchor.push(" ")
+      if(kind == "li" && name == "p" && !tag.closing && compact(parts.join("")) == "") {
+        parts.clear()
+        continue
+      }
+      finishBlock(body, parts, kind, prefix)
+      kind = if(tag.closing) "" else name
+      prefix = ""
+      if(name == "main" || name == "article") {
+        if(!tag.closing && region == "") { body = main; region = name }
+        else if(tag.closing && region == name) { body = page; region = "" }
+      }
+      if(name == "ol" || name == "ul") {
+        if(!tag.closing) lists.push(if(name == "ol") 1 else 0)
+        else if(!lists.isEmpty()) { lists.pop(); () }
+      } else if(kind == "li") {
+        val last = lists.size() - 1
+        if(last >= 0 && lists[last] > 0) {
+          prefix = "#{lists[last]}. "
+          lists[last] = lists[last] + 1
+        } else prefix = "- "
+      }
+    }
+  }
+  finishBlock(body, parts, kind, prefix)
+  finishLink(body, href, anchor)
+  if(main.blocks.isEmpty()) assemble(page, title, scripts, jsNotice, pagePassword || mainPassword)
+  else assemble(main, title, scripts, jsNotice, mainPassword)
+}
+
+export def cleanInline(html: String): String =
+  if(contains(html, "<")) compact(extractArticle(html, "", false).text) else compact(decodeEntities(html))
+
+// Return literal matches in source order, with enough context to quote and a
+// character offset that can also be used to request a longer range.
+export def findPassages(doc: Article, term: String): List<Passage> = {
+  val needle = toLowerCase(trim(term))
+  if(needle == "") return []
+  val matches: Array<Passage> = Array#empty()
+  val n = length(doc.text)
+  val size = length(needle)
+  mutable headings = doc.headings
+  mutable heading = ""
+  mutable start = 0
+  val lower = toLowerCase(doc.text)
+  while(start < n && matches.size() < 20) {
+    val offset = lower.indexOf(needle, start)
+    if(offset < 0) break
+    while(!headings.isEmpty() && head(headings).offset <= offset) {
+      heading = head(headings).text
+      headings = tail(headings)
+    }
+    val text = substring(doc.text, max(0, offset - 100), min(n, offset + size + 100))
+    matches.push(Passage { heading; text; offset })
+    start = offset + size
+  }
+  matches.toList()
+}

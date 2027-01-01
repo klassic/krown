@@ -5,17 +5,17 @@ import std.regex
 import std.result.{attempt, unwrapOr}
 import std.url.{Url, encodePart, parseUrl}
 
-private val webScheme = regex("(?i)^https?://")
-private val anyScheme = regex("(?i)^[a-z][a-z0-9+.-]*:")
-private val space = regex("\\s")
-private val controls = regex("[\\x00-\\x1f\\x7f]")
-private val hostName = regex("[a-zA-Z0-9_\\u0080-\\u{10ffff}.-]+")
-private val numeric = regex("[0-9.]+")
-private val emptyPort = regex("^[^/?#]*:(?:[/?#]|$)")
+val webScheme = regex("(?i)^https?://")
+val anyScheme = regex("(?i)^[a-z][a-z0-9+.-]*:")
+val space = regex("\\s")
+val controls = regex("[\\x00-\\x1f\\x7f]")
+val hostName = regex("[a-zA-Z0-9_\\u0080-\\u{10ffff}.-]+")
+val numeric = regex("[0-9.]+")
+val emptyPort = regex("^[^/?#]*:(?:[/?#]|$)")
 
 // parseUrl handles ports and separates a bracketed IPv6 literal from its port.
 // Keep credentials out of both the address bar and saved bookmarks.
-private def valid(url: Url, raw: String): Boolean = {
+def valid(url: Url, raw: String): Boolean = {
   val host = url.host
   if(!url.hasHost || host == "" || url.user != "" || contains(raw, "\\") || space.isIn(host)) return false
   val rest = substring(raw, length(url.scheme) + 3, length(raw))
@@ -26,17 +26,25 @@ private def valid(url: Url, raw: String): Boolean = {
   hostName.matchesAll(host)
 }
 
-def isWebUrl(url: String): Boolean =
-  String#byteLength(url) <= 98304 && webScheme.isIn(url) &&
+export def isWebUrl(url: String): Boolean =
+  String#byteLength(url) <= 98304 && webScheme.isIn(url) && !controls.isIn(url) &&
   unwrapOr(attempt(() => valid(parseUrl(url), url)), false)
 
-def destination(input: String): String = {
+export val searchEngines: List<String> = ["DuckDuckGo", "Google", "Bing"]
+
+export def searchEndpoint(engine: String): String = engine match {
+  case "Google" => "https://www.google.com/search"
+  case "Bing" => "https://www.bing.com/search"
+  case _ => "https://duckduckgo.com/"
+}
+
+export def destination(input: String, engine: String = "DuckDuckGo"): String = {
   val text = trim(input)
   // The search query can grow threefold through percent encoding. The FFI
   // copies strings into a shared 128 KiB buffer for each call.
   if(text == "" || String#byteLength(text) > 32768 || controls.isIn(text)) return ""
   if(webScheme.isIn(text)) return if(isWebUrl(text)) text else ""
-  val search = () => "https://duckduckgo.com/?q=" + encodePart(text)
+  val search = () => searchEndpoint(engine) + "?q=" + encodePart(text)
   if(space.isIn(text)) return if(anyScheme.isIn(text)) "" else search()
 
   // A colon may also introduce a port. Only infer a scheme for recognizable

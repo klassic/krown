@@ -1,0 +1,109 @@
+module browserdialogs
+
+import std.gui
+import std.list
+import std.result.{attempt}
+import address.{searchEngines}
+import bookmarks.{Bookmark, filterLinks}
+import preferences.{Settings}
+
+export record SettingsDialog { panel: Widget; engines: Widget; history: Widget; restore: Widget; apply: Widget }
+
+export def makeSettings(owner: Widget, initial: Settings, save: (Settings) => Unit): SettingsDialog = {
+  val panel = dialog(owner, "Krown の設定", 490).padding(20).spacing(12)
+  label(panel, "アドレスバーとホームで使う検索エンジン").font(11, true)
+  val engines = dropDown(panel, searchEngines)
+  select(engines, searchEngines.indexOf(initial.engine))
+  label(panel, "終了後も保存するデータ").font(11, true)
+  val history = checkbox(panel, "閲覧履歴を保存する（直近 100 件）", initial.history)
+  val restore = checkbox(panel, "次の起動時に前回のタブを復元する", initial.restore)
+  paragraph(panel, "チェックを外して保存すると、該当する Krown の保存データを削除します。WebView2 の Cookie やキャッシュは残ります。").color("muted")
+  val actions = row(panel)
+  spacer(actions)
+  button(actions, "キャンセル", () => close(panel))
+  val apply = button(actions, "保存", () => {
+    val value = Settings { engine = searchEngines[selected(engines)]; history = isChecked(history); restore = isChecked(restore) }
+    attempt(() => save(value)) match {
+      case Ok(_) => close(panel)
+      case Err(reason) => alertError(panel, "設定を保存できませんでした", reason)
+    }
+  }).primary()
+  shortcut(panel, "Escape", () => close(panel))
+  SettingsDialog { panel; engines; history; restore; apply }
+}
+
+export record LinkDialog {
+  panel: Widget
+  query: Widget
+  items: Widget
+  title: Widget
+  url: Widget
+  save: Widget
+  erase: Widget
+  open: Widget
+}
+
+// Resolve edits by URL in the current collection, so visits that complete
+// while this dialog is open are not lost when saving an older selection.
+export def makeLinks(owner: Widget, caption: String, all: () => List<Bookmark>,
+  change: (String, String, String) => Unit, go: (String) => Unit): LinkDialog = {
+  val panel = dialog(owner, caption, 680, 500).padding(16).spacing(10)
+  val query = searchField(panel).placeholder("タイトルまたは URL で検索")
+  val items = listBox(panel, []).grow().placeholder("該当するページはありません")
+  setAccessibleName(items, caption)
+  val details = grid(panel, 2)
+  label(details, "タイトル")
+  val title = textField(details).grow()
+  label(details, "URL")
+  val url = textField(details).grow()
+  val actions = row(panel)
+  val erase = button(actions, "削除").icon("delete")
+  val save = button(actions, "変更を保存").icon("save")
+  spacer(actions)
+  button(actions, "閉じる", () => close(panel))
+  val open = button(actions, "開く").primary()
+  mutable shown: List<Bookmark> = []
+  val chooseRow = (i: Int) => {
+    val usable = i >= 0 && i < shown.size()
+    foreach(control in [title, url, erase, save, open]) setEnabled(control, usable)
+    setText(title, if(usable) shown[i].title else "")
+    setText(url, if(usable) shown[i].url else "")
+  }
+  val refresh = (preferred: String) => {
+    shown = filterLinks(all(), text(query))
+    setItems(items, shown.map((entry) => entry.title + "    " + entry.url))
+    val index = shown.map((entry) => entry.url).indexOf(preferred)
+    val selectedIndex = if(shown.isEmpty()) -1 else max(0, index)
+    select(items, selectedIndex)
+    chooseRow(selectedIndex)
+  }
+  val applyEdit = (remove: Boolean) => {
+    val i = selected(items)
+    if(i >= 0 && i < shown.size()) {
+      val next = if(remove) "" else trim(text(url))
+      if(!remove && next == "") {
+        alertError(panel, "URL を入力してください", "ページを削除するには「削除」を押してください。")
+      } else {
+        attempt(() => change(shown[i].url, text(title), next)) match {
+          case Ok(_) => refresh(next)
+          case Err(reason) => alertError(panel, "保存できませんでした", reason)
+        }
+      }
+    }
+  }
+  val visit = (i: Int) => if(i >= 0 && i < shown.size()) {
+    close(panel)
+    go(shown[i].url)
+  }
+  onEdit(query, (value) => refresh(""))
+  onEnter(query, () => visit(selected(items)))
+  onSelect(items, chooseRow)
+  onActivate(items, visit)
+  onClick(open, () => visit(selected(items)))
+  onClick(save, () => applyEdit(false))
+  onClick(erase, () => applyEdit(true))
+  shortcut(panel, "Escape", () => close(panel))
+  shortcut(panel, "Ctrl+F", () => { focus(query); selectAll(query) })
+  refresh("")
+  LinkDialog { panel; query; items; title; url; save; erase; open }
+}

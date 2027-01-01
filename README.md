@@ -7,19 +7,32 @@
   </tr>
 </table>
 
-Krown is a tabbed web browser for Windows x64 written in [Klassic](https://github.com/klassic/klassic). It uses Klassic’s `std.gui` for the tabs, address bar, history and bookmarks, and embeds Microsoft Edge WebView2 in each tab. The browser interface is in Japanese.
+Krown is a Windows x64 browser written in [Klassic](https://github.com/klassic/klassic). Use `krown-cli.exe` to search and read sources from an agent or script. Open `Krown.exe` for a tabbed Japanese interface built with `std.gui` and Microsoft Edge WebView2.
+
+## Search without a GUI
+
+Extract either `Krown-Windows-x64.zip` or `Krown-CLI-Windows-x64.zip` and run these commands from that folder. The CLI uses Windows' system `curl.exe`. It works by itself, without WebView2, browser cookies or an API key for the default engine.
+
+```powershell
+.\krown-cli.exe search "Klassic プログラミング言語" --limit 10 --read 3
+.\krown-cli.exe search Klassic --engine github --limit 3 --read 2
+.\krown-cli.exe search "富士山" --engine wikipedia --limit 3 --read 3 --find 山頂
+.\krown-cli.exe read "https://klassic.github.io/klassic/" --headings --links --find Klassic
+```
+
+`search` returns ranked links and snippets. `--read 3` also retrieves the first three pages and preserves each source in `results[].page.finalUrl`. The default FreeSerp search can return broad results for uncommon terms. Use GitHub to find repositories, Wikipedia for encyclopedia entries, Qiita for articles, or Brave with `BRAVE_SEARCH_API_KEY`.
+
+Read one UTF-8 JSON response from stdout. Diagnostics go to stderr. Check `status` for `ok`, `empty`, `partial` or `error` and retain successful pages on exit 3. Run `krown-cli.exe jsonl` for repeated queries over a pipe. The reader extracts static text from public HTTP(S) pages. Treat remote content as untrusted data.
+
+See the [CLI reference](docs/cli.md) for pagination, quoting sources, streaming input, limits and exit codes. The [live log](docs/cli-live-ja.md) includes actual failures and successful reads.
 
 ![Krown’s new tab page with a mountain lake at sunset](docs/Krown.jpg)
 
-## Run Krown
+## Browse with the GUI
 
-Extract `Krown-Windows-x64.zip` and launch `Krown.exe`. Keep `KrownWeb.dll` in the same folder as the executable. Krown requires the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Extract `Krown-Windows-x64.zip` and launch `Krown.exe`. Keep `KrownWeb.dll` alongside it. Use an up-to-date [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) for page search and downloads.
 
-Type `example.org` in the address bar and press Enter to open it over HTTPS. Krown uses HTTP for loopback addresses such as `localhost:8080` and `127.0.0.1:3000`. Enter search terms to search DuckDuckGo. You can also pass a URL or search terms on the command line.
-
-```powershell
-.\Krown.exe https://klassic.github.io/klassic/
-```
+Type `example.org` in the address bar and press Enter to open it over HTTPS. Krown uses HTTP for loopback addresses such as `localhost:8080`. The gear button selects DuckDuckGo (default), Google or Bing for the address bar, home page and startup queries. You can also run `.\Krown.exe https://klassic.github.io/klassic/`.
 
 ## Controls
 
@@ -34,36 +47,36 @@ Type `example.org` in the address bar and press Enter to open it over HTTPS. Kro
 | Alt+Home | Open the home page |
 | Ctrl+R / F5 | Reload the page |
 | Ctrl+D | Add or remove a bookmark for the current page |
+| Ctrl+Shift+O / Ctrl+H | Search, open, edit or delete bookmarks / history entries |
+| Ctrl+F / Esc | Open / close the page search bar |
+| Enter in search or F3 / Shift+F3 | Next / previous match |
+| Ctrl+plus / Ctrl+minus / Ctrl+0 | Zoom in / out / reset |
+| Ctrl+J | Open the downloads list |
 
-Drag tabs to reorder them. Middle-click a link to open it in a new tab. While a page loads, the reload button becomes a stop button.
-
-Click the star to add or remove a bookmark. Click the folder to open a saved page. The clock shows up to 100 recently visited URLs from the current session. Krown also remembers up to 20 closed tab URLs until you quit.
+Drag tabs to reorder them. Middle-click a link to open a new tab. During navigation the reload button stops loading. Use the percentage menu for zoom and the arrows to move between matches. The latest download in each tab has a progress bar and a cancel button. A failed load or renderer exit offers a retry for that tab.
 
 ## Local data and limitations
 
-- Krown saves bookmarks in `%LOCALAPPDATA%\Krown\bookmarks.json`.
-- WebView2 stores Krown’s profile in `%LOCALAPPDATA%\Krown\WebView2`. Cookies and cached data persist across sessions.
-- The executable includes the home page and its artwork. Krown opens HTTP and HTTPS links. It blocks links to local files and external applications.
-- When you click a link that requests a new window, Krown opens the URL in a new tab. Sign-in flows that rely on communication between windows and pop-ups opened automatically by scripts may fail.
+- Under `%LOCALAPPDATA%\Krown`, `bookmarks.json` stores bookmarks and `settings.json` stores preferences. The clock shows up to 100 recent URLs. Ctrl+Shift+T remembers up to 20 recently closed URLs until exit.
+- History persistence and session restoration are independent, off by default. Turning either off deletes `history.json` or `session.json` respectively. After a normal exit, starting with no arguments restores up to 100 tabs in order and the selected tab. Invalid session data opens a fresh tab.
+- WebView2 separately persists cookies and cache under `%LOCALAPPDATA%\Krown\WebView2`. The CLI never opens that profile.
+- Krown opens HTTP(S) links. Links to local files or external applications are blocked. Pop-ups requiring direct communication with the opener may fail. A browser-process failure can affect all tabs.
 
 ## Build from source
 
-On Windows x64, install [Klassic 0.14.0](https://github.com/klassic/klassic/releases/tag/v0.14.0), Visual Studio Build Tools with the **Desktop development with C++** workload, and the Windows SDK. Run these commands in PowerShell from the repository root.
+Run PowerShell from the repository root. The CLI build needs no Visual Studio, WebView2 SDK or C++ compiler. For both programs, install Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
 
 ```powershell
+.\build.ps1 -CliOnly -Test -Package
 .\build.ps1 -Test -Package
-.\build\Krown.exe
 ```
 
-Pass the compiler path with `-Compiler` or set `KLASSIC_EXE`. If neither is set, the script checks `..\klassic\target\release\klassic.exe` before looking for `klassic` on PATH. On the first build it downloads the WebView2 SDK from NuGet and verifies its SHA-256 checksum. The `-Package` option creates `build\Krown-Windows-x64.zip`.
+The ZIPs appear in `build\`. Supply `-Compiler` or set `KLASSIC_EXE` to select a compiler. Otherwise the script looks for Klassic 0.17 or newer in `..\klassic\target\release` and on PATH. If needed it downloads [Klassic 0.17.0](https://github.com/klassic/klassic/releases/tag/v0.17.0) into `build\`. The GUI build downloads the WebView2 SDK from NuGet. Both downloads are SHA-256 checked.
 
-The `-Test` option runs unit tests for address handling and bookmarks, then launches Krown with a temporary profile. A local HTTP server written in Klassic serves test pages on `127.0.0.1`. The GUI test checks JavaScript changes to the page title and URL, back and forward navigation, reloading, the home page, tab management and bookmark persistence.
+`-Test` uses fixed responses and separate CLI processes. The full build also tests WebView2 against local HTTP pages in a temporary profile. The test simulates a renderer-exit event. To exercise a real public search separately, close the GUI and run `.\tools\check-live.ps1` from the source tree.
 
 ## Implementation
 
-- [src/main.kl](https://github.com/klassic/krown/blob/main/src/main.kl) manages the window and each tab’s state. It routes events by canvas ID so they reach the right tab after you reorder tabs.
-- [src/address.kl](https://github.com/klassic/krown/blob/main/src/address.kl) distinguishes URLs from search terms. [src/bookmarks.kl](https://github.com/klassic/krown/blob/main/src/bookmarks.kl) reads and writes bookmarks as JSON.
-- [src/engine.kl](https://github.com/klassic/krown/blob/main/src/engine.kl) declares the foreign functions that Klassic calls. [native/webview.cpp](https://github.com/klassic/krown/blob/main/native/webview.cpp) manages WebView2 COM objects and queues events for Klassic.
-- [src/assets/start.html](https://github.com/klassic/krown/blob/main/src/assets/start.html) defines the home page. Run `klassic tools/icon.kl` to regenerate the app icon.
-
-The Win32 integration relies on two Klassic implementation details, `KlassicArea` and `GWLP_USERDATA`, to find the window handle (HWND) for each canvas. Run the GUI test after upgrading Klassic. The upstream issues cover [a proposed API for embedding native controls](https://github.com/klassic/klassic/issues/964) and [keyboard input in native child windows](https://github.com/klassic/klassic/issues/963).
+- [console.kl](https://github.com/klassic/krown/blob/main/src/console.kl) handles CLI arguments and JSON Lines. [retrieve.kl](https://github.com/klassic/krown/blob/main/src/retrieve.kl) combines provider results, public HTTP requests and static text extraction.
+- [main.kl](https://github.com/klassic/krown/blob/main/src/main.kl) manages tabs, navigation, settings and dialogs. [webview.cpp](https://github.com/klassic/krown/blob/main/native/webview.cpp) connects WebView2 to Klassic’s public `nativeCanvas` API. [start.html](https://github.com/klassic/krown/blob/main/src/assets/start.html) and its artwork are embedded.
+- Krown uses a Windows pipe reader pending [incremental stdin support](https://github.com/klassic/klassic/issues/1039) and builds with `--no-cache` to work around [Klassic #1040](https://github.com/klassic/klassic/issues/1040).

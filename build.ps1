@@ -2,12 +2,42 @@
 param(
     [string]$Compiler = $env:KLASSIC_EXE,
     [switch]$PrepareOnly,
+    [switch]$CliOnly,
+    [switch]$GuiOnly,
     [switch]$Test,
     [switch]$Package
 )
 $ErrorActionPreference = 'Stop'
 $out = Join-Path $PSScriptRoot 'build'
 $sdk = Join-Path $out 'sdk'
+
+function Get-KrownCompiler {
+    # Native canvas hosting and module exports require a recent compiler.
+    $local = Join-Path $PSScriptRoot '..\klassic\target\release\klassic.exe'
+    $installed = Get-Command klassic -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    foreach ($candidate in $local, $installed.Source) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf) -and
+            (& $candidate --version) -match '^klassic (\d+\.\d+\.\d+)' -and
+            [version]$Matches[1] -ge [version]'0.17.0') { return $candidate }
+    }
+
+    $dir = Join-Path $out 'klassic-0.17.0'
+    $exe = Join-Path $dir 'klassic.exe'
+    $digest = '861E0C3E2E85B1CE311797726D60314CED24571E485ED9B54D2A060FA291D828'
+    if (-not (Test-Path -LiteralPath $exe) -or (Get-FileHash -LiteralPath $exe).Hash -ne $digest) {
+        Write-Host 'Downloading the Klassic 0.17.0 Windows x64 compiler into build/'
+        $archive = Join-Path $out 'klassic-0.17.0.zip'
+        $ProgressPreference = 'SilentlyContinue'
+        $url = 'https://github.com/klassic/klassic/releases/download/v0.17.0/klassic-v0.17.0-x86_64-pc-windows-msvc.zip'
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $archive
+        if ((Get-FileHash -LiteralPath $archive).Hash -ne '930177E13EFF8DE9486B26E14AEE3767BA7AB3C6DA9E0560B720D36DCAC58C57') {
+            throw 'Klassic archive failed SHA-256 verification.'
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath $dir -Force
+        if ((Get-FileHash -LiteralPath $exe).Hash -ne $digest) { throw 'Klassic failed SHA-256 verification.' }
+    }
+    return $exe
+}
 
 function Initialize-WebViewSdk {
     $version = '1.0.4443.33'
@@ -45,7 +75,7 @@ function Build-WebViewBridge {
         & cl.exe /nologo /std:c++17 /O2 /LD /MT /EHsc /utf-8 /FeKrownWeb.dll `
             /I sdk\build\native\include ..\native\webview.cpp `
             /link sdk\build\native\x64\WebView2LoaderStatic.lib `
-            user32.lib comctl32.lib ole32.lib advapi32.lib version.lib
+            user32.lib ole32.lib advapi32.lib version.lib
         if ($LASTEXITCODE -ne 0) { throw "WebView2 bridge build failed ($LASTEXITCODE)." }
     } finally { Pop-Location }
 }
@@ -55,11 +85,11 @@ function Invoke-KlassicCompiler {
     if ($LASTEXITCODE -ne 0) { throw "klassic $args failed ($LASTEXITCODE)." }
 }
 
-function Test-KrownWindow {
+function Test-KrownWindow([string]$Binaries = $out) {
     $testDir = Join-Path $out ("smoke-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $testDir | Out-Null
-    $start = [Diagnostics.ProcessStartInfo]::new("$out\Krown.exe", '--smoke-test')
-    $start.WorkingDirectory = $out
+    $start = [Diagnostics.ProcessStartInfo]::new("$Binaries\Krown.exe", '--smoke-test')
+    $start.WorkingDirectory = $Binaries
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.WindowStyle = 'Hidden'
@@ -71,6 +101,9 @@ function Test-KrownWindow {
             throw 'Krown smoke test timed out after 90 seconds.'
         }
         if ($process.ExitCode -ne 0) { throw "Krown smoke test failed ($($process.ExitCode))." }
+        if (-not (Select-String -LiteralPath "$testDir\test.log" -Encoding UTF8 -Pattern '^PASS$' -Quiet)) {
+            throw 'GUI closed before finishing the smoke test.'
+        }
     } catch {
         Write-Host "Smoke test files retained in $testDir"
         if (Test-Path -LiteralPath "$testDir\test.log") {
@@ -94,16 +127,24 @@ function Test-KrownWindow {
 function New-KrownPackage {
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $files = [ordered]@{
-        'Krown.exe' = "$out\Krown.exe"
-        'KrownWeb.dll' = "$out\KrownWeb.dll"
+        'krown-cli.exe' = "$out\krown-cli.exe"
         'README.md' = "$PSScriptRoot\README.md"
         'README-ja.md' = "$PSScriptRoot\README-ja.md"
         'docs/Krown.jpg' = "$PSScriptRoot\docs\Krown.jpg"
+        'docs/cli.md' = "$PSScriptRoot\docs\cli.md"
+        'docs/cli-live-ja.md' = "$PSScriptRoot\docs\cli-live-ja.md"
+        'docs/browser-goals-ja.md' = "$PSScriptRoot\docs\browser-goals-ja.md"
         'LICENSE-Klassic.txt' = "$PSScriptRoot\LICENSE-Klassic.txt"
-        'LICENSE-WebView2.txt' = "$sdk\LICENSE.txt"
-        'NOTICE-WebView2.txt' = "$sdk\NOTICE.txt"
     }
-    $path = Join-Path $out 'Krown-Windows-x64.zip'
+    if ($CliOnly) {
+        $path = Join-Path $out 'Krown-CLI-Windows-x64.zip'
+    } else {
+        $files['Krown.exe'] = "$out\Krown.exe"
+        $files['KrownWeb.dll'] = "$out\KrownWeb.dll"
+        $files['LICENSE-WebView2.txt'] = "$sdk\LICENSE.txt"
+        $files['NOTICE-WebView2.txt'] = "$sdk\NOTICE.txt"
+        $path = Join-Path $out 'Krown-Windows-x64.zip'
+    }
     $stream = [IO.File]::Create($path)
     try {
         $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
@@ -113,33 +154,50 @@ function New-KrownPackage {
             }
         } finally { $zip.Dispose() }
     } finally { $stream.Dispose() }
+    if ($Test) {
+        $unpacked = Join-Path $out ("unpacked-" + [guid]::NewGuid().ToString('N'))
+        Write-Host "Verifying the extracted package in $unpacked"
+        [IO.Compression.ZipFile]::ExtractToDirectory($path, $unpacked)
+        & "$PSScriptRoot\tests\test_cli.ps1" -Executable "$unpacked\krown-cli.exe"
+        if (-not $CliOnly) { Test-KrownWindow $unpacked }
+        if ((Split-Path -Parent (Resolve-Path -LiteralPath $unpacked).Path) -eq $out) {
+            Remove-Item -LiteralPath $unpacked -Recurse -Force
+        }
+    }
     Get-Item -LiteralPath $path
 }
 
+if ($CliOnly -and ($GuiOnly -or $PrepareOnly)) { throw '-CliOnly excludes -GuiOnly and -PrepareOnly.' }
+if ($GuiOnly -and $Package) { throw 'Omit -GuiOnly to package both executables.' }
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-Initialize-WebViewSdk
+if (-not $CliOnly) { Initialize-WebViewSdk }
 if ($PrepareOnly) { return }
-if (-not $Compiler) {
-    $Compiler = Join-Path $PSScriptRoot '..\klassic\target\release\klassic.exe'
-    if (-not (Test-Path -LiteralPath $Compiler -PathType Leaf)) {
-        $Compiler = (Get-Command klassic -CommandType Application).Source
-    }
-}
+if (-not $Compiler) { $Compiler = Get-KrownCompiler }
 if (Test-Path -LiteralPath $Compiler -PathType Leaf) {
     $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
     Invoke-KlassicCompiler --version
-    Build-WebViewBridge
     if ($Test) {
         foreach ($case in Get-ChildItem -LiteralPath tests -Filter '*.kl' -File | Sort-Object Name) {
+            if ($CliOnly -and $case.BaseName -in 'test_bookmarks','test_preferences') { continue }
+            if ($GuiOnly -and $case.BaseName -notin 'test_address','test_bookmarks','test_preferences') { continue }
             Write-Host "Testing $($case.Name)"
             Invoke-KlassicCompiler $case.FullName
         }
     }
-    Invoke-KlassicCompiler build
-    if ($Test) { Test-KrownWindow }
+    if (-not $GuiOnly) {
+        Invoke-KlassicCompiler build --no-cache src/console.kl -o build/krown-cli.exe
+        if ($Test -and -not $Package) { & "$PSScriptRoot\tests\test_cli.ps1" -Executable "$out\krown-cli.exe" }
+        Get-Item -LiteralPath "$out\krown-cli.exe"
+    }
+    if (-not $CliOnly) {
+        Build-WebViewBridge
+        # Cached std.http constants fail to compile in klassic/klassic#1040.
+        Invoke-KlassicCompiler build --no-cache
+        if ($Test -and -not $Package) { Test-KrownWindow }
+        Get-Item -LiteralPath "$out\Krown.exe"
+    }
     if ($Package) { New-KrownPackage }
-    Get-Item -LiteralPath "$out\Krown.exe"
 } finally { Pop-Location }

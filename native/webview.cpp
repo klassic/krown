@@ -2,10 +2,10 @@
 // on std.gui's COM STA. Queue events so Klassic never re-enters a UI handler.
 #define NOMINMAX
 #include <windows.h>
-#include <commctrl.h>
 #include <wrl.h>
 #include <WebView2.h>
 #include <algorithm>
+#include <cmath>
 #include <deque>
 #include <map>
 #include <memory>
@@ -25,18 +25,20 @@ std::wstring wide(const char* text) {
     return result;
 }
 
+std::string utf8(LPCWSTR text) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (!n) return {};
+    std::string result(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, result.data(), n, nullptr, nullptr);
+    result.pop_back();
+    return result;
+}
+
 template<class T>
 std::string readText(T* object, HRESULT (STDMETHODCALLTYPE T::*getter)(LPWSTR*)) {
     LPWSTR text = nullptr;
-    std::string result;
-    if (SUCCEEDED((object->*getter)(&text)) && text) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
-        if (n) {
-            result.resize(n);
-            WideCharToMultiByte(CP_UTF8, 0, text, -1, result.data(), n, nullptr, nullptr);
-            result.pop_back();
-        }
-    }
+    HRESULT hr = (object->*getter)(&text);
+    std::string result = SUCCEEDED(hr) && text ? utf8(text) : "";
     CoTaskMemFree(text);
     return result;
 }
@@ -46,6 +48,7 @@ bool isWeb(const std::string& uri) {
 }
 
 std::string homeUri;
+ComPtr<ICoreWebView2Environment> environment;
 
 struct Event {
     int id;
@@ -61,32 +64,15 @@ void fail(int id, const char* reason, HRESULT hr) {
     events.push_back({id, "error", std::string(reason) + code});
 }
 
-// std/gui/win32.kl creates a KlassicArea for a canvas and marks its main
-// HWND with widget.id * 4 + 1. Look only on this GUI thread, even before show().
-HWND canvasWindow(int id) {
-    struct Search { LONG_PTR mark; HWND result; } search{LONG_PTR(id) * 4 + 1, nullptr};
-    EnumThreadWindows(GetCurrentThreadId(), [](HWND root, LPARAM data) -> BOOL {
-        EnumChildWindows(root, [](HWND child, LPARAM data) -> BOOL {
-            auto& target = *reinterpret_cast<Search*>(data);
-            wchar_t name[32];
-            if (GetWindowLongPtrW(child, GWLP_USERDATA) == target.mark &&
-                GetClassNameW(child, name, 32) && wcscmp(name, L"KlassicArea") == 0) {
-                target.result = child;
-                return FALSE;
-            }
-            return TRUE;
-        }, data);
-        return !reinterpret_cast<Search*>(data)->result;
-    }, reinterpret_cast<LPARAM>(&search));
-    return search.result;
-}
-
 const char* shortcut(UINT key) {
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
     bool alt = GetKeyState(VK_MENU) < 0;
     bool shift = GetKeyState(VK_SHIFT) < 0;
     if (ctrl && !alt && key == VK_TAB) return shift ? "Ctrl+Shift+Tab" : "Ctrl+Tab";
     if (ctrl && !alt && shift && key == 'T') return "Ctrl+Shift+T";
+    if (ctrl && !alt && shift && key == 'O') return "Ctrl+Shift+O";
+    if (ctrl && !alt && (key == VK_OEM_PLUS || key == VK_ADD)) return "Ctrl++";
+    if (!ctrl && !alt && key == VK_F3) return shift ? "Shift+F3" : "F3";
     if (shift) return nullptr;
     if (ctrl && !alt) {
         switch (key) {
@@ -95,6 +81,11 @@ const char* shortcut(UINT key) {
         case 'W': return "Ctrl+W";
         case 'D': return "Ctrl+D";
         case 'R': return "Ctrl+R";
+        case 'F': return "Ctrl+F";
+        case 'H': return "Ctrl+H";
+        case 'J': return "Ctrl+J";
+        case '0': case VK_NUMPAD0: return "Ctrl+0";
+        case VK_OEM_MINUS: case VK_SUBTRACT: return "Ctrl+-";
         }
     } else if (alt && !ctrl) {
         switch (key) {
@@ -111,7 +102,12 @@ struct View : std::enable_shared_from_this<View> {
     HWND host;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> page;
+    ComPtr<ICoreWebView2Find> finder;
+    std::string target;
+    std::wstring smokeDownload;
+    ComPtr<ICoreWebView2DownloadOperation> latest;
     UINT64 navigation = 0;
+    bool stopped = false;
     HRESULT status = S_OK;
 
     View(int id, HWND host) : id(id), host(host) {}
@@ -120,9 +116,91 @@ struct View : std::enable_shared_from_this<View> {
         events.push_back({id, kind, std::move(value)});
     }
 
-    void resize() {
-        RECT bounds{};
-        if (controller && GetClientRect(host, &bounds)) controller->put_Bounds(bounds);
+    void countMatches() {
+        int active = -1, count = 0;
+        finder->get_ActiveMatchIndex(&active);
+        finder->get_MatchCount(&count);
+        // WebView2 numbers matches from 1 and uses -1 for no active match.
+        emit("matches", std::to_string(std::max(0, active)) + " / " + std::to_string(count));
+    }
+
+    void find(const char* term) {
+        ComPtr<ICoreWebView2Environment15> env;
+        ComPtr<ICoreWebView2FindOptions> options;
+        if (!finder || FAILED(environment.As(&env)) || FAILED(env->CreateFindOptions(&options))) {
+            emit("unsupported", "find");
+            return;
+        }
+        options->put_FindTerm(wide(term).c_str());
+        options->put_ShouldHighlightAllMatches(TRUE);
+        options->put_SuppressDefaultFindDialog(TRUE);
+        auto done = Callback<ICoreWebView2FindStartCompletedHandler>(
+            [weak = weak_from_this()](HRESULT hr) -> HRESULT {
+                if (auto view = weak.lock(); view && SUCCEEDED(hr)) view->countMatches();
+                return S_OK;
+            });
+        if (FAILED(finder->Start(options.Get(), done.Get()))) emit("unsupported", "find");
+    }
+
+    void zoom(int step) {
+        double factor = 1;
+        controller->get_ZoomFactor(&factor);
+        int percent = std::clamp(static_cast<int>(std::round(factor * 100)) + step, 25, 500);
+        // Programmatic changes need not raise ZoomFactorChanged.
+        if (SUCCEEDED(controller->put_ZoomFactor(step == 0 ? 1 : percent / 100.0))) showZoom();
+    }
+
+    void showZoom() {
+        double factor = 1;
+        controller->get_ZoomFactor(&factor);
+        emit("zoom", std::to_string(std::lround(factor * 100)) + "%");
+    }
+
+    void download(ICoreWebView2DownloadStartingEventArgs* args) {
+        // Leave WebView2's download UI and its safety checks enabled. Tests
+        // redirect the loopback fixture into the disposable test profile.
+        if (!smokeDownload.empty() && FAILED(args->put_ResultFilePath(smokeDownload.c_str()))) {
+            args->put_Cancel(TRUE);
+            return;
+        }
+        ComPtr<ICoreWebView2DownloadOperation> op;
+        if (FAILED(args->get_DownloadOperation(&op))) return;
+        latest = op;
+        auto path = readText(args, &ICoreWebView2DownloadStartingEventArgs::get_ResultFilePath);
+        emit("filename", path.substr(path.find_last_of("\\/") + 1));
+        emit("download", "started");
+        auto progress = Callback<ICoreWebView2BytesReceivedChangedEventHandler>(
+            [weak = weak_from_this()](ICoreWebView2DownloadOperation* op, IUnknown*) -> HRESULT {
+                auto view = weak.lock();
+                if (view && view->latest.Get() == op) {
+                    INT64 bytes = 0, total = 0;
+                    op->get_BytesReceived(&bytes);
+                    op->get_TotalBytesToReceive(&total);
+                    view->emit("progress", total > 0 ? std::to_string(std::lround(100.0 * bytes / total)) + "%"
+                                                    : std::to_string(bytes / 1024) + " KiB");
+                }
+                return S_OK;
+            });
+        auto changed = Callback<ICoreWebView2StateChangedEventHandler>(
+            [weak = weak_from_this()](ICoreWebView2DownloadOperation* op, IUnknown*) -> HRESULT {
+                auto view = weak.lock();
+                COREWEBVIEW2_DOWNLOAD_STATE state{};
+                if (view && view->latest.Get() == op && SUCCEEDED(op->get_State(&state))) {
+                    if (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
+                        view->emit("download", "completed");
+                        view->latest.Reset();
+                    } else if (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
+                        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason{};
+                        op->get_InterruptReason(&reason);
+                        view->emit("download", reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED
+                            ? "canceled" : "interrupted");
+                    } else view->emit("download", "started");
+                }
+                return S_OK;
+            });
+        EventRegistrationToken token{};
+        op->add_BytesReceivedChanged(progress.Get(), &token);
+        op->add_StateChanged(changed.Get(), &token);
     }
 
     // Close() releases the controller's handlers. Capturing only a weak
@@ -153,13 +231,25 @@ struct View : std::enable_shared_from_this<View> {
                 view.emit("blocked", uri.substr(0, uri.find(':')));
                 return;
             }
+            view.target = isWeb(uri) ? uri : "";
+            view.stopped = false;
             args->get_NavigationId(&view.navigation);
             view.emit("loading", "1");
         });
         watch(page.Get(), &ICoreWebView2::add_NavigationCompleted, [](View& view, auto* args) {
             UINT64 finished = 0;
             args->get_NavigationId(&finished);
-            if (finished == view.navigation) view.emit("loading", "0");
+            if (finished != view.navigation) return;
+            BOOL success = FALSE;
+            COREWEBVIEW2_WEB_ERROR_STATUS reason{};
+            args->get_IsSuccess(&success);
+            args->get_WebErrorStatus(&reason);
+            // A normal download can cancel navigation without failing.
+            if (!success && view.stopped) view.emit("stopped", view.target);
+            else if (!success && reason != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED)
+                view.emit("failed", view.target);
+            else if (success) view.emit("visited");
+            view.emit("loading", "0");
         });
         watch(page.Get(), &ICoreWebView2::add_SourceChanged, [](View& view, auto*) {
             view.emit("source", readText(view.page.Get(), &ICoreWebView2::get_Source));
@@ -188,10 +278,26 @@ struct View : std::enable_shared_from_this<View> {
         }
         watch(page.Get(), &ICoreWebView2::add_ProcessFailed, [](View& view, auto* args) {
             COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
-            if (SUCCEEDED(args->get_ProcessFailedKind(&kind)) &&
-                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+            if (FAILED(args->get_ProcessFailedKind(&kind))) return;
+            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)
+                view.emit("renderer");
+            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
                 view.emit("error", "WebView2 browser process exited.");
         });
+        ComPtr<ICoreWebView2_28> searchable;
+        if (SUCCEEDED(page.As(&searchable)) && SUCCEEDED(searchable->get_Find(&finder))) {
+            watch(finder.Get(), &ICoreWebView2Find::add_ActiveMatchIndexChanged,
+                [](View& view, auto*) { view.countMatches(); });
+            watch(finder.Get(), &ICoreWebView2Find::add_MatchCountChanged,
+                [](View& view, auto*) { view.countMatches(); });
+        }
+        ComPtr<ICoreWebView2_4> downloads;
+        if (SUCCEEDED(page.As(&downloads))) {
+            watch(downloads.Get(), &ICoreWebView2_4::add_DownloadStarting,
+                [](View& view, auto* args) { view.download(args); });
+        }
+        watch(controller.Get(), &ICoreWebView2Controller::add_ZoomFactorChanged,
+            [](View& view, auto*) { view.showZoom(); });
         watch(controller.Get(), &ICoreWebView2Controller::add_AcceleratorKeyPressed,
             [](View& view, auto* args) {
                 COREWEBVIEW2_KEY_EVENT_KIND kind{};
@@ -201,6 +307,8 @@ struct View : std::enable_shared_from_this<View> {
                     kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) return;
                 args->get_VirtualKey(&key);
                 if (auto name = shortcut(key)) {
+                    // Older runtimes can still use their built-in Find dialog.
+                    if (!view.finder && (key == 'F' || key == VK_F3)) return;
                     COREWEBVIEW2_PHYSICAL_KEY_STATUS state{};
                     args->get_PhysicalKeyStatus(&state);
                     args->put_Handled(TRUE);
@@ -208,11 +316,13 @@ struct View : std::enable_shared_from_this<View> {
                 }
             });
         if (FAILED(status)) return status;
-        resize();
-        return controller->put_IsVisible((GetWindowLongPtrW(host, GWL_STYLE) & WS_VISIBLE) != 0);
+        // The initial canvas notification may precede asynchronous creation.
+        RECT bounds{};
+        if (GetClientRect(host, &bounds)) controller->put_Bounds(bounds);
+        return controller->put_IsVisible(IsWindowVisible(host));
     }
 
-    void create(ICoreWebView2Environment* environment) {
+    void create() {
         auto callback = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
             [weak = weak_from_this()](HRESULT hr, ICoreWebView2Controller* created) -> HRESULT {
                 auto view = weak.lock();
@@ -231,22 +341,8 @@ struct View : std::enable_shared_from_this<View> {
 };
 
 std::map<int, std::shared_ptr<View>> views;
-ComPtr<ICoreWebView2Environment> environment;
 unsigned generation = 0;
 
-LRESULT CALLBACK canvasProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
-    auto it = views.find(static_cast<int>(id));
-    if (it != views.end()) {
-        auto view = it->second;
-        if (view->controller) {
-            if (msg == WM_SIZE) view->resize();
-            if (msg == WM_MOVE) view->controller->NotifyParentWindowPositionChanged();
-            if (msg == WM_SHOWWINDOW) view->controller->put_IsVisible(w != 0);
-        }
-    }
-    if (msg == WM_NCDESTROY) RemoveWindowSubclass(hwnd, canvasProc, id);
-    return DefSubclassProc(hwnd, msg, w, l);
-}
 } // namespace
 
 #define API extern "C" __declspec(dllexport)
@@ -260,7 +356,7 @@ API void webInit(const char* profile, const char* home) {
                 fail(-1, "Cannot initialize WebView2 environment", FAILED(hr) ? hr : E_FAIL);
             } else {
                 environment = created;
-                for (auto& item : views) item.second->create(created);
+                for (auto& item : views) item.second->create();
             }
             return S_OK;
         });
@@ -268,17 +364,24 @@ API void webInit(const char* profile, const char* home) {
     if (FAILED(hr)) fail(-1, "Cannot start Microsoft Edge WebView2 Runtime", hr);
 }
 
-API void webCreate(int id) {
+API void webCreate(int id, HWND host) {
     if (views.count(id)) return;
-    HWND host = canvasWindow(id);
-    if (!host || !SetWindowSubclass(host, canvasProc, id, 0)) {
+    if (!host || GetWindowThreadProcessId(host, nullptr) != GetCurrentThreadId()) {
         fail(id, "Cannot attach WebView2 to Klassic canvas", E_HANDLE);
         return;
     }
-    SetWindowLongPtrW(host, GWL_STYLE, GetWindowLongPtrW(host, GWL_STYLE) | WS_CLIPCHILDREN);
     auto view = std::make_shared<View>(id, host);
     views.emplace(id, view);
-    if (environment) view->create(environment.Get());
+    if (environment) view->create();
+}
+
+API void webBounds(int id, int width, int height, int visible) {
+    auto it = views.find(id);
+    if (it == views.end() || !it->second->controller) return;
+    auto controller = it->second->controller;
+    controller->put_Bounds({0, 0, width, height});
+    controller->put_IsVisible(visible);
+    controller->NotifyParentWindowPositionChanged();
 }
 
 API void webClose(int id) {
@@ -286,7 +389,6 @@ API void webClose(int id) {
     if (it != views.end()) {
         auto view = it->second;
         views.erase(it);
-        RemoveWindowSubclass(view->host, canvasProc, id);
         if (view->controller) view->controller->Close();
     }
     events.erase(std::remove_if(events.begin(), events.end(), [id](const Event& e) {
@@ -325,6 +427,33 @@ API void webCommand(int id, const char* action, const char* value) {
     } else if (cmd == "back") view->page->GoBack();
     else if (cmd == "forward") view->page->GoForward();
     else if (cmd == "reload") view->page->Reload();
-    else if (cmd == "stop") view->page->Stop();
+    else if (cmd == "stop") {
+        view->stopped = true;
+        view->page->Stop();
+    }
+    else if (cmd == "homeSearch" && readText(view->page.Get(), &ICoreWebView2::get_Source) == "about:blank") {
+        auto done = Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+            [weak = view->weak_from_this()](HRESULT hr, LPCWSTR json) -> HRESULT {
+                if (auto tab = weak.lock(); tab && SUCCEEDED(hr) && json)
+                    tab->emit("homeSearch", utf8(json));
+                return S_OK;
+            });
+        view->page->ExecuteScript(wide(value).c_str(), done.Get());
+    }
+    else if (cmd == "find") view->find(value);
+    else if (cmd == "findNext" && view->finder) view->finder->FindNext();
+    else if (cmd == "findPrev" && view->finder) view->finder->FindPrevious();
+    else if (cmd == "findStop" && view->finder) view->finder->Stop();
+    else if (cmd == "zoomIn") view->zoom(10);
+    else if (cmd == "zoomOut") view->zoom(-10);
+    else if (cmd == "zoomReset") view->zoom(0);
+    else if (cmd == "testDownload") view->smokeDownload = wide(value);
+    else if (cmd == "cancelDownload" && view->latest) view->latest->Cancel();
+    else if (cmd == "downloads") {
+        ComPtr<ICoreWebView2_9> downloads;
+        if (FAILED(view->page.As(&downloads)) || FAILED(downloads->OpenDefaultDownloadDialog()))
+            view->emit("unsupported", "downloads");
+        else view->emit("downloads");
+    }
     else if (cmd == "focus") view->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }

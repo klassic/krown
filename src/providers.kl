@@ -1,0 +1,199 @@
+module providers
+
+import std.url.{encodePart, parseUrl}
+import std.json
+import std.result.{attempt}
+import std.regex.{regex}
+import article.{cleanInline}
+import address.{isWebUrl}
+
+// A page number always refers to the engine's page before local filtering.
+export record Query {
+  text: String
+  engine: String = "freeserp"
+  lang: String = "auto"
+  domain: String = ""
+  page: Int = 1
+  limit: Int = 10
+}
+export record Hit { rank: Int; title: String; url: String; snippet: String }
+export record SearchPage { hits: List<Hit>; more: Boolean }
+
+val japanese = regex("[\\u3040-\\u30ff\\u3400-\\u9fff]")
+val hostPattern = regex("[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9_-]+)*")
+val sitePattern = regex("(?i)(?:^|\\s)site:([a-z0-9._-]+)(?:\\s|$)")
+
+export def language(q: Query): String =
+  if(q.lang != "auto") q.lang
+  else if(q.engine == "wikipedia" || japanese.isIn(q.text)) "ja" else "all"
+
+def siteTerm(text: String): String = sitePattern.find(text) match {
+  case Some(m) => toLowerCase(head(m.groups()))
+  case None => ""
+}
+
+export def validateQuery(q: Query): Unit = {
+  if(!["freeserp", "wikipedia", "qiita", "brave", "github"].contains(q.engine)) __fail("Unknown engine")
+  if(trim(q.text) == "" || length(q.text) > 600) __fail("Query must be 1 to 600 characters")
+  if(q.limit < 1 || q.limit > 20 || q.page < 1 || q.page > 100) __fail("Use limit 1..20 and page 1..100")
+  if(q.engine == "freeserp" && q.page * q.limit > 100) __fail("FreeSerp supports page * limit up to 100")
+  if(q.engine == "brave" && q.page > 10) __fail("Brave supports pages 1..10")
+  if(q.engine == "github") {
+    if(q.page * q.limit > 1000) __fail("GitHub supports page * limit up to 1000")
+    if(length(q.text) > 256) __fail("Use up to 256 characters for GitHub search")
+    if(q.lang != "auto") __fail("GitHub uses programming language qualifiers such as language:Rust in the query")
+  }
+  if(q.domain != "" && (length(q.domain) > 253 || !hostPattern.matchesAll(q.domain))) __fail("Use a DNS hostname for domain")
+  if(!["auto", "all", "ja", "en"].contains(q.lang)) __fail("Use lang auto, all, ja or en")
+  if(q.engine == "wikipedia" && q.lang == "all") __fail("Use ja or en for Wikipedia")
+  if(q.engine == "qiita" && q.lang != "auto") __fail("Qiita does not support language filtering")
+}
+
+def start(q: Query): Int = (q.page - 1) * q.limit
+def wikiBase(q: Query): String = "https://" + language(q) + ".wikipedia.org"
+
+export def searchUrl(q: Query): String = {
+  val lang = language(q)
+  val web = q.engine == "freeserp" || q.engine == "brave"
+  val query = if(web && q.domain != "" && siteTerm(q.text) == "") "site:" + q.domain + " " + q.text else q.text
+  val term = encodePart(query)
+  q.engine match {
+    case "freeserp" => "https://freeserp.ai/api.php?index=web&q=#{term}&size=#{q.limit}&from=#{start(q)}" +
+      (if(lang == "all") "" else "&lang=" + lang)
+    case "wikipedia" => wikiBase(q) + "/w/api.php?action=query&list=search&format=json&srprop=snippet&srsearch=#{term}&srlimit=#{q.limit}&sroffset=#{start(q)}"
+    case "qiita" => "https://qiita.com/api/v2/items?query=#{term}&per_page=#{q.limit}&page=#{q.page}"
+    case "github" => "https://api.github.com/search/repositories?q=#{term}&per_page=#{q.limit}&page=#{q.page}"
+    case "brave" => "https://api.search.brave.com/res/v1/web/search?q=#{term}&count=#{q.limit}&offset=#{q.page - 1}&text_decorations=false" +
+      (if(lang == "ja") "&country=JP&search_lang=jp" else if(lang == "en") "&search_lang=en" else "")
+    case _ => __fail("Unknown engine")
+  }
+}
+
+def fieldOf(value: Json, key: String): Json = field(value, key) match {
+  case Some(v) => v
+  case None => JNull
+}
+
+def stringOf(value: Json, key: String): String = fieldOf(value, key) match {
+  case JStr(s) => s
+  case _ => ""
+}
+
+def shorten(text: String, maxChars: Int): String =
+  if(length(text) <= maxChars) text else substring(text, 0, maxChars)
+
+def hit(q: Query, item: Json, rank: Int): Hit = {
+  if(q.engine == "github") {
+    // The API's url field is JSON metadata. Read the public repository page.
+    val url = stringOf(item, "html_url")
+    if(!startsWith(url, "https://github.com/")) __fail("Unexpected repository URL")
+    return Hit { rank; title = stringOf(item, "full_name"); url
+      snippet = cleanInline(shorten(stringOf(item, "description"), 2048)) }
+  }
+  val title = cleanInline(shorten(stringOf(item, "title"), 1024))
+  val url = if(q.engine == "wikipedia") wikiBase(q) + "/wiki/" + encodePart(replaceAll(title, " ", "_"))
+    else stringOf(item, "url")
+  val snippet = if(q.engine == "qiita") shorten(stringOf(item, "body"), 240)
+    else stringOf(item, if(q.engine == "brave") "description" else "snippet")
+  Hit { rank; title; url; snippet = cleanInline(shorten(snippet, 2048)) }
+}
+
+def matchesHost(host: String, domain: String): Boolean =
+  domain == "" || host == domain || endsWith(host, "." + domain)
+
+def readPage(q: Query, root: Json): SearchPage = {
+  val rows = q.engine match {
+    case "freeserp" => {
+      if(fieldOf(root, "ok") != JBool(true) || fieldOf(root, "engine_fallback") == JBool(true) ||
+          stringOf(root, "index") != "web") __fail("Unexpected index")
+      fieldOf(root, "results")
+    }
+    case "wikipedia" => fieldOf(fieldOf(root, "query"), "search")
+    case "qiita" => root
+    case "github" => {
+      if(fieldOf(root, "incomplete_results") != JBool(false)) __fail("Missing GitHub completion status")
+      fieldOf(root, "items")
+    }
+    case "brave" => fieldOf(fieldOf(root, "web"), "results")
+    case _ => JNull
+  }
+  val items = rows match {
+    case JArr(xs) => xs
+    case _ => __fail("Missing results")
+  }
+  if(q.engine == "freeserp") {
+    field(root, "count") match {
+      case None => ()
+      case Some(JNum(n)) => if(n != long(items.size())) __fail("Result count mismatch")
+      case _ => __fail("Invalid result count")
+    }
+  }
+  val hits: Array<Hit> = Array#empty()
+  mutable known: Set<String> = %()
+  mutable rank = start(q)
+  mutable candidates = 0
+  mutable usable = 0
+  val domain = toLowerCase(q.domain)
+  val site = siteTerm(q.text)
+  foreach(item in items.take(q.limit)) {
+    rank += 1
+    if(fieldOf(item, "ad") != JBool(true) && fieldOf(item, "sponsored") != JBool(true) &&
+        !["ad", "sponsored"].contains(stringOf(item, "type"))) {
+      // Keep the original rank even when one row is damaged. Count usable
+      // rows before local filters, which can legitimately remove every hit.
+      candidates += 1
+      attempt(() => {
+        val result = hit(q, item, rank)
+        if(trim(result.title) == "" || !isWebUrl(result.url)) __fail("Invalid search result")
+        (result, parseUrl(result.url))
+      }) match {
+        case Err(_) => ()
+        case Ok((result, u)) => {
+          usable += 1
+          val key = u.copy(fragment = "").text()
+          if(!Set#contains(known, key) && matchesHost(u.host, domain) && matchesHost(u.host, site)) {
+            known = Set#add(known, key)
+            hits.push(result)
+          }
+        }
+      }
+    }
+  }
+  if(candidates > 0 && usable == 0) __fail("No usable search results")
+  val more = q.engine match {
+    case "freeserp" => fieldOf(root, "total") match {
+      case JNum(total) => total > long(q.limit * q.page) && (q.page + 1) * q.limit <= 100
+      case _ => __fail("Missing total")
+    }
+    case "wikipedia" => fieldOf(root, "continue") != JNull && q.page < 100
+    case "github" => fieldOf(root, "total_count") match {
+      case JNum(total) => total > long(q.limit * q.page) && q.page < 100 && (q.page + 1) * q.limit <= 1000
+      case _ => __fail("Missing repository count")
+    }
+    case "brave" => fieldOf(fieldOf(root, "query"), "more_results_available") == JBool(true) && q.page < 10
+    case _ => items.size() >= q.limit && q.page < 100
+  }
+  SearchPage { hits = hits.toList(); more }
+}
+
+export def parseResults(q: Query, raw: String): Result<SearchPage, String> = {
+  parse(raw) match {
+    case Err(_) => {
+      val prefix = toLowerCase(shorten(raw, 4096))
+      if(contains(prefix, "captcha") || contains(prefix, "challenge-form") ||
+          contains(prefix, "just a moment...")) Err("restricted") else Err("format_changed")
+    }
+    case Ok(root) => {
+      val failure = fieldOf(root, "error")
+      val code = toLowerCase(if(failure == JNull) stringOf(root, "code") else stringOf(failure, "code"))
+      if(q.engine == "github" && fieldOf(root, "incomplete_results") == JBool(true)) Err("timeout")
+      else if(["ratelimited", "rate_limit_exceeded", "maxlag", "rate_limited"].contains(code)) Err("restricted")
+      else if(["invalid_api_key", "unauthorized", "authentication_required"].contains(code)) Err("authentication")
+      else if(fieldOf(root, "engine_fallback") == JBool(true)) Err("engine_unavailable")
+      else attempt(() => readPage(q, root)) match {
+        case Ok(page) => Ok(page)
+        case Err(_) => Err("format_changed")
+      }
+    }
+  }
+}

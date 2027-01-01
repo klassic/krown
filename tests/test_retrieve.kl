@@ -1,0 +1,156 @@
+import request.{Request, parseArgs, parseRequest}
+import retrieve.{Reply, execute}
+import providers.{searchUrl}
+import transport.{Fetch}
+import std.json
+import std.test.{assertFails}
+
+def member(data: Json, key: String): Json = field(data, key) match {
+  case Some(value) => value
+  case None => __fail("Missing field #{key}")
+}
+
+def row(data: Json, key: String, index: Int): Json = item(member(data, key), index) match {
+  case Some(value) => value
+  case None => __fail("Missing #{key}[#{index}]")
+}
+
+def check(reply: Reply, code: Int, status: String): Unit = {
+  assert(reply.exitCode == code)
+  assert(member(reply.data, "exitCode") == JNum(long(code)))
+  assert(member(reply.data, "status") == JStr(status))
+}
+
+val first = "https://one.example.org/a"
+val second = "https://two.example.org/b"
+val third = "https://two.example.org/c"
+val finalUrl = "https://docs.example.org/guide/start.html"
+val html = "<title>公式ガイド</title><article><h1>手順</h1>" +
+  "<p>日本語で Klassic を学ぶ。</p><p><a href='../more'>詳しく</a></p></article>"
+val fixture = "{\"ok\":true,\"index\":\"web\",\"total\":7,\"results\":[" +
+  "{\"url\":\"#{first}\",\"title\":\"検索タイトル\",\"snippet\":\"検索抜粋\"}," +
+  "{\"url\":\"#{second}\",\"title\":\"別の資料\",\"snippet\":\"概要\"}," +
+  "{\"url\":\"#{third}\",\"title\":\"続き\",\"snippet\":\"三番目\"}]}"
+val query = parseArgs(["search", "日本語", "Klassic", "--limit", "3"])
+val endpoint = searchUrl(query.query)
+val detail = parseArgs(["search", "日本語 Klassic", "--limit", "3", "--read", "2",
+  "--headings", "--links", "--find", "klassic"])
+assert(detail == parseRequest(%["command": JStr("search"), "query": JStr("日本語 Klassic"),
+  "limit": JNum(3L), "read": JNum(2L), "headings": JBool(true), "links": JBool(true),
+  "find": JStr("klassic")]))
+
+def page(url: String, body: String, mime: String = "text/html"): Fetch =
+  Fetch { url; status = 200; body; mime; error = "" }
+
+def errorPage(url: String, error: String, status: Int = 0): Fetch =
+  Fetch { url; status; body = ""; mime = ""; error }
+
+// Record calls outside the callback. Retrieval deliberately catches errors
+// from a single page, so a failed assertion inside the callback could be lost.
+def runSearch(r: Request, expected: List<String>, firstError: String = "", secondError: String = ""): Json = {
+  val calls: Array<String> = Array#empty()
+  val result = execute(r, (url, headers) => {
+    calls.push(if(headers.isEmpty()) url else "unexpected headers")
+    if(url == endpoint) page(url, fixture, "application/json")
+    else if(url == first) {
+      if(firstError == "internal") __fail("test exception")
+      if(firstError == "") page(finalUrl, html) else errorPage(url, firstError)
+    } else if(url == second && secondError != "") errorPage(url, secondError, 429)
+    else page(url, "二番目の本文", "text/plain")
+  })
+  assert(calls.toList() == [endpoint] + expected)
+  if(firstError != "" || secondError != "") check(result, 3, "partial") else check(result, 0, "ok")
+  result.data
+}
+
+val search = runSearch(query, [])
+assert(member(search, "readCount") == JNum(0L))
+assert(field(row(search, "results", 0), "page") == None)
+val full = runSearch(detail, [first, second])
+assert(member(full, "count") == JNum(3L))
+assert(member(full, "readCount") == JNum(2L))
+assert(member(full, "failedCount") == JNum(0L))
+assert(member(full, "nextPage") == JNum(2L))
+assert(field(row(full, "results", 2), "page") == None)
+val hit = row(full, "results", 0)
+assert(member(hit, "rank") == JNum(1L))
+assert(member(hit, "title") == JStr("検索タイトル"))
+assert(member(hit, "snippet") == JStr("検索抜粋"))
+val doc = member(hit, "page")
+assert(member(doc, "url") == JStr(first) && member(doc, "finalUrl") == JStr(finalUrl))
+assert(member(doc, "title") == JStr("公式ガイド"))
+assert(member(doc, "text") == JStr("手順\n\n日本語で Klassic を学ぶ。\n\n詳しく"))
+assert(member(doc, "fetchedAt") != JStr(""))
+assert(member(row(doc, "headings", 0), "text") == JStr("手順"))
+assert(member(row(doc, "links", 0), "url") == JStr("https://docs.example.org/more"))
+val passage = row(doc, "matches", 0)
+assert(member(passage, "url") == JStr(finalUrl))
+assert(member(passage, "heading") == JStr("手順"))
+assert(member(passage, "offset") == JNum(9L))
+val other = member(row(full, "results", 1), "page")
+assert(member(other, "url") == JStr(second) && member(other, "text") == JStr("二番目の本文"))
+
+foreach(reason in ["timeout", "internal"]) {
+  val partial = runSearch(detail, [first, second], reason)
+  assert(member(partial, "readCount") == JNum(1L) && member(partial, "failedCount") == JNum(1L))
+  assert(member(member(row(partial, "results", 0), "page"), "error") == JStr(reason))
+  assert(member(member(row(partial, "results", 1), "page"), "text") == JStr("二番目の本文"))
+}
+// Stop after a rate limit from the same host, while preserving earlier data.
+val limited = runSearch(detail.copy(reads = 3), [first, second], "", "restricted")
+assert(member(limited, "failedCount") == JNum(2L))
+assert(member(member(row(limited, "results", 1), "page"), "httpStatus") == JNum(429L))
+assert(member(member(row(limited, "results", 2), "page"), "error") == JStr("restricted"))
+
+val read = parseArgs(["read", first, "--offset", "1", "--max-chars", "2"])
+def rangeAt(offset: Int): Json = {
+  val result = execute(read.copy(offset = offset), (url, headers) => page(url, "水🚀火木", "text/plain"))
+  check(result, 0, "ok")
+  result.data
+}
+val middle = rangeAt(read.offset)
+assert(member(middle, "offset") == JNum(1L) && member(middle, "text") == JStr("🚀火"))
+assert(member(middle, "totalChars") == JNum(4L) && member(middle, "truncated") == JBool(true))
+assert(member(middle, "nextOffset") == JNum(3L) && field(middle, "links") == None)
+val last = rangeAt(3)
+assert(member(last, "text") == JStr("木") && member(last, "truncated") == JBool(false))
+assert(member(last, "nextOffset") == JNull)
+assert(member(rangeAt(100), "text") == JStr(""))
+
+val empty = execute(query, (url, headers) =>
+  page(url, "{\"index\":\"web\",\"ok\":true,\"total\":0,\"results\":[]}", "application/json"))
+check(empty, 0, "empty")
+assert(member(empty.data, "results") == JArr([]))
+val changed = execute(query, (url, headers) => page(url, "{}", "application/json"))
+check(changed, 8, "error")
+assert(member(changed.data, "error") == JStr("format_changed"))
+foreach((reason, code) in [("network", 4), ("http_error", 4), ("timeout", 5), ("restricted", 6),
+  ("authentication", 7), ("encoding", 9), ("unsupported_type", 9), ("blocked_url", 10),
+  ("redirect_limit", 10), ("too_large", 10)]) {
+  foreach(r in [read, query]) {
+    val reply = execute(r, (url, headers) => errorPage(url, reason))
+    check(reply, code, "error")
+    assert(member(reply.data, "error") == JStr(reason))
+  }
+}
+val script = execute(read, (url, headers) => page(url, "<script src='app.js'></script>"))
+check(script, 9, "error")
+assert(member(script.data, "error") == JStr("requires_javascript"))
+
+assert(parseArgs(["search", "--", "--limit", "test"]).query.text == "--limit test")
+assert(parseArgs(["search", first]).query.text == first)
+foreach(args in [[], ["bad"], ["search"], ["read", first, second], ["read", first, "--read", "1"],
+  ["search", "x", "--read", "2", "--limit", "1"], ["search", "x", "--read", "11", "--limit", "20"],
+  ["search", "x", "--links"], ["search", "x", "--limit"], ["search", "x", "--limit", "NaN"],
+  ["search", "x", "--limit", "3", "--limit", "4"], ["read", first, "--offset", "-1"],
+  ["read", first, "--max-chars", "0"], ["read", first, "--max-chars", "100001"],
+  ["read", first, "--find", "  "], ["read", first, "--find", "あ".repeat(257)]]) {
+  assertFails(() => parseArgs(args))
+}
+val input = %["command": JStr("read"), "url": JStr(first)]
+assertFails(() => parseRequest(Map#put(input, "headings", JStr("yes"))))
+assertFails(() => parseRequest(Map#put(input, "limit", JNum(3L))))
+assertFails(() => parseRequest(Map#put(input, "offset", JNum(2097153L))))
+assertFails(() => parseRequest(Map#put(input, "maxChars", JReal(1.5))))
+assertFails(() => parseRequest(Map#put(input, "unknown", JBool(true))))
+println("Request and retrieval fixtures passed")

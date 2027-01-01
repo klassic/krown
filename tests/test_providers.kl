@@ -1,0 +1,75 @@
+import providers
+import std.url.{parseUrl}
+import std.test.{assertFails}
+
+val query = Query { text = "\"日本語\" C++ & C#"; limit = 4 }
+assert(parseUrl(searchUrl(query)).parameter("q") == query.text)
+assert(parseUrl(searchUrl(query)).parameter("lang") == "ja")
+assert(parseUrl(searchUrl(query.copy(text = "https://example.org"))).parameter("q") == "https://example.org")
+assert(parseUrl(searchUrl(query.copy(page = 2))).parameter("from") == "4")
+assertFails(() => validateQuery(query.copy(page = 99)))
+assertFails(() => validateQuery(query.copy(domain = "invalid/name")))
+
+val fixture = "{\"ok\":true,\"index\":\"web\",\"total\":12,\"results\":[" +
+  "{\"ad\":true,\"title\":\"ad\",\"url\":\"https://ads.example.org/\"}," +
+  "{\"title\":\"<b>日本語</b>\",\"url\":\"https://news.example.org/a\",\"snippet\":\"a &amp; b\"}," +
+  "{\"title\":\"dup\",\"url\":\"https://news.example.org/a#abc\"}," +
+  "{\"title\":\"Other\",\"url\":\"https://notexample.org/\"}]}"
+val hit = Hit { rank = 2; title = "日本語"; url = "https://news.example.org/a"; snippet = "a & b" }
+val scoped = SearchPage { hits = [hit]; more = true }
+assert(parseResults(query.copy(domain = "example.org"), fixture) == Ok(scoped))
+assert(parseResults(query.copy(text = "site:example.org test"), fixture) == Ok(scoped))
+assert(parseResults(query, fixture) == Ok(scoped.copy(hits = [hit,
+  Hit { rank = 4; title = "Other"; url = "https://notexample.org/"; snippet = "" }])))
+val zero = "{\"index\":\"web\",\"ok\":true,\"total\":0,\"results\":[]}"
+assert(parseResults(query, zero) == Ok(SearchPage { hits = []; more = false }))
+def freeRows(count: Int, rows: String): String =
+  "{\"index\":\"web\",\"ok\":true,\"total\":#{count},\"count\":#{count},\"results\":[#{rows}]}"
+val good = "{\"title\":\"日本語\",\"url\":\"https://news.example.org/a\",\"snippet\":\"a &amp; b\"}"
+val bad = "{\"title\":\"broken\",\"url\":\"https://other.org/a b\"}"
+val relative = "{\"title\":\"broken\",\"url\":\"/relative-link\"}"
+val filtered = Ok(SearchPage { hits = []; more = false })
+assert(parseResults(query, freeRows(1, "")) == Err("format_changed"))
+assert(parseResults(query, freeRows(1, relative)) == Err("format_changed"))
+assert(parseResults(query, freeRows(2, bad + "," + relative)) == Err("format_changed"))
+assert(parseResults(query, freeRows(3, bad + "," + good + ",{}")) == Ok(scoped.copy(more = false)))
+assert(parseResults(query, freeRows(1, "{\"sponsored\":true}")) == filtered)
+assert(parseResults(query, freeRows(2, "{\"ad\":true}," + bad)) == Err("format_changed"))
+assert(parseResults(query.copy(domain = "other.org"), freeRows(2, bad + "," + good)) == filtered)
+assert(parseResults(query.copy(text = "site:other.org test"), freeRows(1, good)) == filtered)
+assert(parseResults(query, "{}") == Err("format_changed"))
+assert(parseResults(query, "<html>captcha</html>") == Err("restricted"))
+assert(parseResults(query, "{\"engine_fallback\":true}") == Err("engine_unavailable"))
+val wiki = query.copy(engine = "wikipedia")
+val sample = "{\"query\":{\"search\":[{\"title\":\"水\", \"snippet\":\"<span>みず</span>\"}]},\"continue\":{\"sroffset\":1}}"
+assert(parseResults(wiki, sample) == Ok(SearchPage { more = true; hits =
+  [Hit { rank = 1; title = "水"; url = "https://ja.wikipedia.org/wiki/%E6%B0%B4"; snippet = "みず" }] }))
+assert(parseResults(wiki, "{\"error\":{\"code\":\"ratelimited\"}}") == Err("restricted"))
+assert(parseResults(query.copy(engine = "brave"), "{\"web\":{\"results\":[]}}") ==
+  Ok(SearchPage { hits = []; more = false }))
+assert(parseResults(query.copy(engine = "qiita"), "[]") == Ok(SearchPage { hits = []; more = false }))
+
+val github = Query { engine = "github"; text = "Klassic 日本語 language:C++"; page = 2; limit = 2 }
+val endpoint = parseUrl(searchUrl(github))
+assert(endpoint.host == "api.github.com" && endpoint.path == "/search/repositories")
+assert(endpoint.parameter("q") == github.text)
+assert(endpoint.parameter("per_page") == "2" && endpoint.parameter("page") == "2")
+assertFails(() => validateQuery(github.copy(lang = "ja")))
+assertFails(() => validateQuery(github.copy(text = "a".repeat(257))))
+assertFails(() => validateQuery(github.copy(page = 51, limit = 20)))
+val repos = "{\"total_count\":8,\"incomplete_results\":false,\"items\":[" +
+  "{\"full_name\":\"org/first\",\"html_url\":\"https://github.com/org/first\"," +
+  "\"url\":\"https://api.github.com/repos/org/first\",\"description\":\"最初の言語\"}," +
+  "{\"full_name\":\"org/second\",\"html_url\":\"https://github.com/org/second\",\"description\":null}]}"
+assert(parseResults(github, repos) == Ok(SearchPage { more = true; hits = [
+  Hit { rank = 3; title = "org/first"; url = "https://github.com/org/first"; snippet = "最初の言語" },
+  Hit { rank = 4; title = "org/second"; url = "https://github.com/org/second"; snippet = "" }
+] }))
+assert(parseResults(github, "{\"total_count\":0,\"incomplete_results\":false,\"items\":[]}") ==
+  Ok(SearchPage { hits = []; more = false }))
+assert(parseResults(github.copy(page = 50, limit = 20),
+  "{\"total_count\":3500,\"incomplete_results\":false,\"items\":[]}") == Ok(SearchPage { hits = []; more = false }))
+assert(parseResults(github, "{\"incomplete_results\":true,\"items\":[]}") == Err("timeout"))
+assert(parseResults(github, "{\"items\":[]}") == Err("format_changed"))
+assert(parseResults(github, replaceAll(repos, "https://github.com/", "https://other.org/")) == Err("format_changed"))
+println("Search provider fixtures passed")

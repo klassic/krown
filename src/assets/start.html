@@ -68,12 +68,12 @@
     <path fill="currentColor" d="M2 25 28 50 50 23 72 50 98 25 87 71H13ZM13 79H87V89H13Z"/>
     <circle cx="50" cy="10" r="8" fill="#f1844c"/>
   </svg>Krown</h1>
-  <form action="https://duckduckgo.com/" role="search">
+  <form id="krown-search" role="search">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
       <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
     </svg>
-    <input name="q" placeholder="DuckDuckGo で検索" aria-label="DuckDuckGo で検索" autocomplete="off" required>
-    <button aria-label="検索"><svg width="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <input name="q" placeholder="ウェブを検索" aria-label="ウェブを検索" autocomplete="off" required disabled>
+    <button aria-label="検索" disabled><svg width="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4 12h16m-7-7 7 7-7 7"/>
     </svg></button>
   </form>
@@ -159,6 +159,16 @@
   <g id="front" fill="#092e41"></g>
 </svg>
 <script>
+  // Krown supplies the same search engine used by the address field.
+  window.krownSearch = (engine, endpoint) => {
+    const form = document.getElementById('krown-search');
+    const field = form.elements.q;
+    form.action = endpoint;
+    field.placeholder = engine + ' で検索';
+    field.setAttribute('aria-label', field.placeholder);
+    field.disabled = form.querySelector('button').disabled = false;
+    return form.action;
+  };
   // Fixed seed makes the pine silhouettes and ripples stable between visits.
   let seed = 53;
   const rand = () => (seed = seed * 16807 % 2147483647) / 2147483647;

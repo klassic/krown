@@ -1,6 +1,6 @@
 [package]
 name = "Krown"
-klassic = "0.14"
+klassic = "0.17"
 main = "src/main.kl"
 directory = "src"
 windowed = true

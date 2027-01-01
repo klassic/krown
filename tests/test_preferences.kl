@@ -1,0 +1,43 @@
+import bookmarks
+import preferences
+import std.file.{temporaryDirectory}
+import std.dir.{deleteTree}
+import std.test.{assertFails}
+
+def checkProfile(dir: String): Unit = {
+  val fresh = Session { urls = [""]; activeIndex = 0 }
+  assert(readSession(dir) == fresh)
+  assert(readSettings(dir) == Settings {})
+  val settings = Settings { engine = "Bing"; history = true; restore = true }
+  saveSettings(dir, settings)
+  assert(readSettings(dir) == settings)
+  val session = Session { urls = ["https://example.org/", "", "http://localhost:9000/"]; activeIndex = 2 }
+  saveSession(dir, session)
+  assert(readSession(dir) == session)
+  val a = Bookmark { title = "東京"; url = "https://example.org/a" }
+  val b = Bookmark { title = "Klassic"; url = "https://example.org/b" }
+  val entries = [a, b]
+  assert(filterLinks(entries, "東京") == [a])
+  assert(filterLinks(entries, "kLaSS") == [b])
+  assert(filterLinks(entries, "ORG/A") == [a])
+  val renamed = editLink(entries, b.url, "Krown", "https://example.org/c")
+  assert(renamed[1].title == "Krown" && renamed[1].url == "https://example.org/c")
+  assert(editLink(entries, a.url, "", "") == [b])
+  assertFails(() => editLink(entries, b.url, "Duplicate", a.url))
+  assertFails(() => editLink(entries, b.url, "Unsafe", "file:///test"))
+  val history = dir + "/history.json"
+  saveLinks(history, renamed)
+  assert(readBookmarks(history) == renamed)
+  saveSettings(dir, Settings {})
+  assert(!FileOutput#exists(history) && !FileOutput#exists(dir + "/session.json"))
+  FileOutput#write(dir + "/settings.json", "{")
+  FileOutput#write(dir + "/session.json", "{")
+  assert(readSettings(dir) == Settings {} && readSession(dir) == fresh)
+  FileOutput#write(dir + "/session.json", "{\"urls\":[\"javascript:void(0)\"],\"activeIndex\":0}")
+  assert(readSession(dir) == fresh)
+} cleanup {
+  deleteTree(dir)
+}
+
+checkProfile(temporaryDirectory())
+println("Profile tests passed")

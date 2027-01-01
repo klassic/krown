@@ -1,0 +1,45 @@
+module preferences
+
+import address.{isWebUrl, searchEngines}
+import std.file.{replaceFile}
+import std.json.{encode, decode}
+import std.result.{attempt, unwrapOr}
+
+export record Settings {
+  engine: String = "DuckDuckGo"
+  history: Boolean = false
+  restore: Boolean = false
+}
+export record Session { urls: List<String>; activeIndex: Int }
+
+export def readSettings(profile: String): Settings = unwrapOr(attempt(() => {
+  val value: Settings = decode(FileInput#readAll(profile + "/settings.json"))
+  if(searchEngines.any((name) => name == value.engine)) value else Settings {}
+}), Settings {})
+
+export def saveSettings(profile: String, value: Settings): Unit = {
+  replaceFile(profile + "/settings.json", encode(value))
+  foreach((enabled, name) in [(value.history, "history.json"), (value.restore, "session.json")]) {
+    val path = profile + "/" + name
+    if(!enabled && FileOutput#exists(path)) FileOutput#delete(path)
+  }
+}
+
+// Restore the tab order and selection only. Empty URLs are local home pages.
+// Limit how many WebView2 controllers a damaged or edited file can create.
+export def readSession(profile: String): Session = {
+  val fresh = Session { urls = [""]; activeIndex = 0 }
+  unwrapOr(attempt(() => {
+    val state: Session = decode(FileInput#readAll(profile + "/session.json"))
+    if(state.urls.size() > 100 || state.activeIndex < 0 || state.activeIndex >= state.urls.size() ||
+        state.urls.any((url) => url != "" && !isWebUrl(url))) fresh else state
+  }), fresh)
+}
+
+export def saveSession(profile: String, state: Session): Unit = {
+  val urls = state.urls.take(100).map((url) => if(isWebUrl(url)) url else "")
+  replaceFile(profile + "/session.json", encode(Session {
+    urls
+    activeIndex = min(state.activeIndex, urls.size() - 1)
+  }))
+}

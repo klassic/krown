@@ -1,0 +1,323 @@
+module transport
+
+import address.{isWebUrl}
+import std.bytes.{bytesOf, firstInvalid, rawText}
+import std.concurrent.{Channel, channel}
+import std.net.{netAddressBytes, netAddressText, netAllocate, netRelease, resolve}
+import std.process.{ChildProcess, startProcess}
+import std.regex
+import std.result.{attempt, unwrapOr}
+import std.url.{parseUrl, Url}
+
+export record Fetch { url: String; status: Int; body: String; mime: String; error: String }
+
+val bodyLimit = 2097152
+val redirectLimit = 5
+val urlLimit = 16384
+val userAgent = "Krown/0.2 (+https://github.com/klassic/krown)"
+
+def failed(url: String, error: String, status: Int = 0, mime: String = ""): Fetch =
+  Fetch { url; status; body = ""; mime; error }
+
+// Exclude private, link-local, loopback, shared, multicast, documentation and
+// transition ranges. In IPv6 only consider global unicast in 2000::/3.
+// https://www.iana.org/assignments/iana-ipv4-special-registry/
+// https://www.iana.org/assignments/iana-ipv6-special-registry/
+export def publicAddress(ip: String): Boolean = {
+  val bytes = netAddressBytes(ip)
+  if(bytes.size() != 4 && bytes.size() != 16) return false
+  val a = int(bytes[0])
+  val b = int(bytes[1])
+  val c = int(bytes[2])
+  val d = int(bytes[3])
+  if(bytes.size() == 16) {
+    return a >= 32 && a < 64 &&
+      !(a == 32 && b == 1 && (c <= 1 || c == 13 && d == 184)) &&
+      !(a == 32 && b == 2) && !(a == 63 && b == 255 && c < 16)
+  }
+  netAddressText(bytes) == ip && a > 0 && a < 224 && a != 10 && a != 127 &&
+    !(a == 100 && b >= 64 && b <= 127) &&
+    !(a == 169 && b == 254) && !(a == 172 && b >= 16 && b <= 31) &&
+    !(a == 192 && (b == 168 || b == 0 && (c == 0 || c == 2) || b == 88 && c == 99)) &&
+    !(a == 198 && (b == 18 || b == 19 || b == 51 && c == 100)) &&
+    !(a == 203 && b == 0 && c == 113) && ip != "168.63.129.16"
+}
+
+// Use the system directory, never an executable found in the working
+// directory or on PATH. The Win32 calls here run on Klassic's main thread.
+extern "kernel32.dll" def systemDirectory(buffer: Long, units: Int): Int = "GetSystemDirectoryW"
+extern "kernel32.dll" def toWide(page: Int, flags: Int, src: Long, n: Int, dst: Long, units: Int): Int = "MultiByteToWideChar"
+extern "kernel32.dll" def toUtf8(page: Int, flags: Int, src: Long, units: Int, dst: Long, n: Int, fallback: Long, used: Long): Int = "WideCharToMultiByte"
+extern "normaliz.dll" def toAscii(flags: Int, src: Long, n: Int, dst: Long, space: Int): Int = "IdnToAscii"
+
+def utf8(wide: Long, units: Int): String = {
+  val n = toUtf8(65001, 128, wide, units, 0L, 0, 0L, 0L)
+  if(n <= 0) __fail("encoding")
+  val buf = netAllocate(n + 1)
+  {
+    if(toUtf8(65001, 128, wide, units, buf, n, 0L, 0L) != n) __fail("encoding")
+    __stringAt(buf)
+  } cleanup { netRelease(buf, n + 1) }
+}
+
+def curlDirectory(): String = {
+  val buf = netAllocate(1024)
+  {
+    val n = systemDirectory(buf, 512)
+    if(n <= 0 || n >= 512) __fail("network")
+    utf8(buf, n)
+  } cleanup { netRelease(buf, 1024) }
+}
+
+def convert(raw: String, page: Int, idn: Boolean = false): String = {
+  val n = String#byteLength(raw)
+  if(n == 0) return ""
+  // Pass the original bytes without the size limit for extern String arguments.
+  val buf = netAllocate(n * 3 + 512)
+  {
+    val wide = buf + long(n + n % 2)
+    __pokeText(buf, raw, 0, n)
+    val units = toWide(page, 8, buf, n, wide, n)
+    if(units <= 0) __fail("encoding")
+    if(!idn) utf8(wide, units)
+    else {
+      val dst = wide + long(n * 2)
+      val count = toAscii(2, wide, units, dst, 254)
+      if(count <= 0) __fail("blocked_url")
+      toLowerCase(utf8(dst, count))
+    }
+  } cleanup { netRelease(buf, n * 3 + 512) }
+}
+
+val nonAscii = regex("[^\\x00-\\x7f]")
+val dnsName = regex("(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\.)+[a-z][a-z0-9-]*")
+val internalName = regex("\\.(?:localhost|local|localdomain|internal|home|lan|onion|arpa)$")
+
+// Canonicalize the precise URL sent to curl. Reject userinfo, zone identifiers
+// and ambiguous numeric forms, including octal and single-integer IPv4.
+def target(raw: String): Url = {
+  if(String#byteLength(raw) > urlLimit || !isWebUrl(raw) || contains(raw, "\"")) __fail("blocked_url")
+  val u = parseUrl(raw)
+  if(u.port == 0) __fail("blocked_url")
+  val host = if(nonAscii.isIn(u.host)) convert(u.host, 65001, true) else u.host
+  val literal = netAddressBytes(host)
+  if(literal.size() != 0) {
+    if(!publicAddress(host)) __fail("blocked_url")
+    return u.copy(host = netAddressText(literal), fragment = "")
+  } else {
+    if(String#byteLength(host) > 253 || !dnsName.matchesAll(host) || internalName.isIn(host)) __fail("blocked_url")
+    foreach(part in split(host, ".")) if(String#byteLength(part) > 63) __fail("blocked_url")
+  }
+  u.copy(host = host, fragment = "")
+}
+
+// A DNS response containing any non-public address fails closed. For a
+// dual-stack answer prefer IPv4. Pass only a single numeric address onward.
+def chooseAddress(host: String, millis: Int): String = {
+  if(netAddressBytes(host).size() > 0) return host
+  val result: Channel<List<String>> = channel()
+  thread(() => result.send(unwrapOr(attempt(() => resolve(host)), [])))
+  val answers = result.receiveWithin(if(millis < 4000) millis else 4000) match {
+    case None => __fail("timeout")
+    case Some(ips) => ips
+  }
+  if(isEmpty(answers)) __fail("network")
+  mutable chosen = head(answers)
+  foreach(ip in answers) {
+    if(!publicAddress(ip)) __fail("blocked_url")
+    if(contains(chosen, ":") && !contains(ip, ":")) chosen = ip
+  }
+  chosen
+}
+
+val httpCharset = regex("(?i)(?:^|;)\\s*charset\\s*=\\s*[\"']?([a-z0-9._-]+)")
+val htmlCharset = regex("(?i)<meta\\s+[^>]*?charset\\s*=\\s*[\"']?([a-z0-9._-]+)")
+val xmlCharset = regex("(?i)^\\s*<\\?xml\\s+[^>]*?encoding\\s*=\\s*[\"']?([a-z0-9._-]+)")
+
+def charsetOf(pattern: Regex, text: String): String = pattern.find(text) match {
+  case Some(m) => toLowerCase(head(m.groups()))
+  case None => ""
+}
+
+def decodeBody(raw: String, mime: String, contentType: String): String = {
+  if(String#byteIndexOf(raw, "\u0000") >= 0) __fail("encoding")
+  val n = String#byteLength(raw)
+  if(startsWith(raw, "\ufeff")) return convert(String#byteSlice(raw, 3, n), 65001)
+  mutable label = charsetOf(httpCharset, contentType)
+  if(label == "" && (mime == "text/html" || endsWith(mime, "xml"))) {
+    // The prefix can end inside a character, and might not be UTF-8.
+    // Copy only ASCII bytes, preserving the positions of markup delimiters.
+    val prefix = Array#new(if(n < 2048) n else 2048, 32B)
+    mutable i = 0
+    while(i < prefix.size()) {
+      val b = String#byteAt(raw, i)
+      if(b < 128) prefix[i] = uint8(b)
+      i += 1
+    }
+    val start = rawText(prefix)
+    label = charsetOf(xmlCharset, start)
+    if(label == "" && mime == "text/html") label = charsetOf(htmlCharset, start)
+  }
+  if(label == "" || label == "utf-8" || label == "utf8" || label == "us-ascii") convert(raw, 65001)
+  else if(["shift_jis", "shift-jis", "sjis", "windows-31j", "cp932", "x-sjis"].contains(label)) convert(raw, 932)
+  else if(label == "euc-jp") convert(raw, 20932)
+  else if(label == "windows-1252" || label == "iso-8859-1") convert(raw, 1252)
+  else __fail("encoding")
+}
+
+def supported(mime: String): Boolean =
+  mime == "text/html" || mime == "text/plain" || mime == "text/markdown" ||
+  mime == "application/xhtml+xml" || mime == "application/json" || mime == "text/json" ||
+  mime == "application/xml" || mime == "text/xml" || mime == "application/rss+xml" ||
+  mime == "application/atom+xml" || mime == "application/feed+json"
+
+// Kept separate from the network so local fixtures exercise the real decoder.
+export def decodeResponse(url: String, status: Int, contentType: String, raw: String): Fetch = {
+  val mime = toLowerCase(trim(head(split(contentType, ";"))))
+  if(status == 401 || status == 407) return failed(url, "authentication", status, mime)
+  if(status == 403 || status == 429 || status == 451) return failed(url, "restricted", status, mime)
+  if(status == 408 || status == 504) return failed(url, "timeout", status, mime)
+  if(status < 200 || status >= 300) return failed(url, "http_error", status, mime)
+  if(!supported(mime)) return failed(url, "unsupported_type", status, mime)
+  if(String#byteLength(raw) > bodyLimit) return failed(url, "too_large", status, mime)
+  attempt(() => decodeBody(raw, mime, contentType)) match {
+    case Err(_) => failed(url, "encoding", status, mime)
+    case Ok(body) => if(String#byteLength(body) > bodyLimit) failed(url, "too_large", status, mime)
+      else Fetch { url; status; body; mime; error = "" }
+  }
+}
+
+def millisLeft(deadline: Long): Int = {
+  val remaining = (deadline - Time#nanos()) / 1000000L
+  if(remaining <= 0L) __fail("timeout")
+  int(remaining)
+}
+
+// Enforce a second size bound on decompressed bytes even on older curl builds.
+def readLimited(child: ChildProcess): String = {
+  val chunks: Array<String> = Array#empty()
+  mutable n = 0
+  mutable part = child.readSome()
+  while(part != "") {
+    n += String#byteLength(part)
+    if(n > bodyLimit + 65536) __fail("too_large")
+    chunks.push(part)
+    part = child.readSome()
+  }
+  join(chunks.toList(), "")
+} cleanup {
+  // Only the reader owns the output handle. A timeout can end curl while
+  // this thread is still draining its last bytes.
+  child.close()
+}
+
+def transfer(u: Url, address: String, headers: String, deadline: Long): String = {
+  val directory = curlDirectory()
+  val root = String#byteSlice(directory, 0, String#byteLastIndexOf(directory, "\\"))
+  val pin = if(contains(address, ":")) "[#{address}]" else address
+  // Disable config before all other options. --connect-to routes every host
+  // to this numeric address, retaining the URL hostname for TLS and HTTP.
+  // No --location. Each new destination goes through the same checks.
+  val child = startProcess(directory + "\\curl.exe", [
+    "--disable", "--silent", "--globoff", "--noproxy", "*", "--proto", "=http,https",
+    "--connect-to", "::#{pin}:#{u.portOrUsual()}", "--max-filesize", "#{bodyLimit}",
+    "--connect-timeout", "5", "--max-time", "12", "--compressed",
+    "--user-agent", userAgent, "--header", "@-",
+    "--write-out", "\\n%{http_code}\\n%{content_type}\\n%{redirect_url}\\n%{remote_ip}",
+    "--url", u.text()
+  ], false, directory, %["SystemRoot": root], false)
+  mutable reading = false
+  {
+    child.write(headers)
+    child.closeInput()
+    val result: Channel<Result<String, String>> = channel()
+    thread(() => result.send(attempt(() => readLimited(child))))
+    reading = true
+    val output = result.receiveWithin(millisLeft(deadline)) match {
+      case Some(Ok(text)) => text
+      case Some(Err(reason)) => __fail(reason)
+      case None => __fail("timeout")
+    }
+    child.waitWithin(long(millisLeft(deadline))) match {
+      case Some(0) => output
+      case Some(63) => __fail("too_large")
+      case Some(28) => __fail("timeout")
+      case Some(_) => __fail("network")
+      case None => __fail("timeout")
+    }
+  } cleanup {
+    if(child.isRunning()) child.kill()
+    child.wait()
+    if(!reading) child.close()
+  }
+}
+
+// A redirect has no document body. Its URL is the next candidate, which
+// still needs a fresh DNS lookup and pin before the next request.
+export def decodeTransfer(url: String, ip: String, output: String, hops: Int): Fetch = {
+  // The four trailing lines come from curl's write-out. The preceding bytes
+  // may contain arbitrary line breaks and need not be UTF-8 yet.
+  mutable start = String#byteLength(output)
+  mutable lines = 0
+  while(start > 0 && lines < 4) {
+    start -= 1
+    if(String#byteAt(output, start) == 10) lines += 1
+  }
+  if(lines != 4) return failed(url, "network")
+  if(start > bodyLimit) return failed(url, "too_large")
+  val tail = String#byteSlice(output, start + 1, String#byteLength(output))
+  if(firstInvalid(bytesOf(tail)) >= 0) return failed(url, "encoding")
+  val info = Array#fromList(split(tail, "\n"))
+  if(!publicAddress(info[3]) || netAddressText(netAddressBytes(info[3])) != ip) return failed(url, "blocked_url")
+  if(!String#isInt(info[0])) return failed(url, "network")
+  val status = String#parseInt(info[0])
+  if((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && info[2] != "") {
+    if(hops >= redirectLimit) return failed(url, "redirect_limit", status)
+    return attempt(() => target(info[2])) match {
+      case Err(_) => failed(url, "blocked_url", status)
+      case Ok(next) => Fetch { url = next.text(); status; body = ""; mime = ""; error = "" }
+    }
+  }
+  decodeResponse(url, status, info[1], String#byteSlice(output, 0, start))
+}
+
+val extraHeader = regex("(?i)(?:accept|x-subscription-token): [\\x20-\\x7e]+")
+
+def fetchHop(u: Url, headers: List<String>, hops: Int, deadline: Long): Fetch = {
+  val url = u.text()
+  // For the trusted Brave API integration only. Keep secrets off the command
+  // line, out of the child environment, and out of all subsequent requests.
+  mutable input = ""
+  foreach(header in headers) {
+    if(u.scheme != "https" || u.host != "api.search.brave.com" || u.portOrUsual() != 443 ||
+        !extraHeader.matchesAll(header)) return failed(url, "blocked_url")
+    input += header + "\n"
+    if(String#byteLength(input) > 2048) return failed(url, "blocked_url")
+  }
+  val ip = chooseAddress(u.host, millisLeft(deadline))
+  decodeTransfer(url, ip, transfer(u, ip, input, deadline), hops)
+}
+
+export def fetchPublic(url: String, headers: List<String> = []): Fetch = {
+  val deadline = Time#nanos() + 15000000000L
+  mutable u = attempt(() => target(url)) match {
+    case Err(_) => return failed("", "blocked_url")
+    case Ok(value) => value
+  }
+  mutable hops = 0
+  while(hops <= redirectLimit) {
+    val extra = if(hops == 0) headers else []
+    attempt(() => fetchHop(u, extra, hops, deadline)) match {
+      case Ok(value) => {
+        if(value.error != "" || value.status < 300) return value
+        u = parseUrl(value.url)
+        hops += 1
+      }
+      case Err(reason) => {
+        val code = if(reason == "timeout" || reason == "too_large" || reason == "blocked_url") reason else "network"
+        return failed(u.text(), code)
+      }
+    }
+  }
+  failed(u.text(), "redirect_limit")
+}

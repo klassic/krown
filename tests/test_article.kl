@@ -1,0 +1,98 @@
+import article
+
+val site = "https://example.org/docs/read.html?x=1"
+val fixture = "<!doctype html><html><head><TITLE>資料 &amp; API</TITLE>" +
+  "<script>if (a < b) alert('<article>ad</article>');</script>" +
+  "<style>.ignore { display: none; }</style></head><body>" +
+  "<header>Site</header><nav><a href='/'>Home</a></nav><div>Outside</div>" +
+  "<main><article><header><h1>日本語 <em>ガイド</em> 🚀</h1></header>" +
+  "<p>段落&amp;記号。<br>続き</p><aside>Ads</aside>" +
+  "<ul><li>一つ目<li><strong>二つ</strong>目</ul><ol><li>A</li><li>B</li></ol>" +
+  "<H2 id='sample'>使い方</H2><p>Run <code>Klassic</code>.</p>" +
+  "<pre><code>if (n &lt; 2) {\n  <span>println</span>(n)\n}</code></pre>" +
+  "<p><a title='x > y' href=\"../help?x=1&amp;y=2\">公式 <b>ヘルプ</b></a> " +
+  "<a href=/other>次へ</a> <a href='//docs.example.org'>資料</a>" +
+  "<a href='/other'>duplicate</a><a href='javascript:foo()'>bad</a></p>" +
+  "<!-- <h1>Fake</h1> --><section aria-hidden='true'>Hidden</section>" +
+  "<div class='sidebar'><div>Other</div>Links</div>" +
+  "<footer>Footer</footer></article></main></body></html>"
+val doc = extractArticle(fixture, site, false)
+assert(doc.error == "")
+assert(doc.title == "資料 & API")
+assert(doc.text.startsWith("日本語 ガイド 🚀\n\n段落&記号。\n続き"))
+assert(doc.text.contains("- 一つ目\n- 二つ目"))
+assert(doc.text.contains("1. A\n2. B"))
+assert(doc.text.contains("if (n < 2) {\n  println(n)\n}"))
+foreach(word in ["Outside", "Home", "Site", "Ads", "Fake", "Other", "Hidden", "Footer", "alert", "display"]) {
+  if(doc.text.contains(word)) __fail("Unexpected #{word} in #{doc.text}")
+}
+assert(doc.headings.size() == 2)
+assert(doc.headings[0] == Heading { level = 1; text = "日本語 ガイド 🚀"; offset = 0 })
+val section = doc.headings[1]
+assert(section.level == 2 && section.text == "使い方")
+assert(substring(doc.text, section.offset, section.offset + 3) == "使い方")
+assert(doc.links == [
+  Link { title = "公式 ヘルプ"; url = "https://example.org/help?x=1&y=2" },
+  Link { title = "次へ"; url = "https://example.org/other" },
+  Link { title = "資料"; url = "https://docs.example.org" }
+])
+val matches = findPassages(doc, "klassic")
+assert(matches.size() == 1 && matches[0].heading == "使い方")
+assert(matches[0].text.contains("Run Klassic."))
+assert(substring(doc.text, matches[0].offset, matches[0].offset + 7) == "Klassic")
+assert(findPassages(doc, "記号")[0].heading == "日本語 ガイド 🚀")
+assert(findPassages(doc, "").isEmpty())
+assert(findPassages(doc, "absent").isEmpty())
+assert(cleanInline("  <b>One</b> &amp;\n <em>two</em> <script>no</script> ") == "One & two")
+assert(decodeEntities("&lt;&gt;&quot;&apos;&#39;&#x672c;&#128640;&unknown;") == "<>\"''本🚀&unknown;")
+assert(decodeEntities("&amp;lt; x & y &#xD800;") == "&lt; x & y �")
+val plain = extractArticle("1 < 2 &lt; 3\r\n次の行", site, true)
+assert(plain.error == "" && plain.text == "1 < 2 &lt; 3\n次の行")
+assert(extractArticle("<h2>見出し</h2><p>本文", site, false).title == "見出し")
+assert(extractArticle("<p>1 < 2 &amp; 3 > 2</p>", site, false).text == "1 < 2 & 3 > 2")
+assert(extractArticle("<nav>Links</nav>", site, false).error == "no_content")
+assert(extractArticle("<pre>\n  \n</pre>", site, false).error == "no_content")
+assert(extractArticle("  \n  ", site, true).error == "no_content")
+assert(extractArticle("<div id=root></div><script src='app.js'></script>", site, false).error == "requires_javascript")
+assert(extractArticle("<noscript>Please enable JavaScript</noscript>", site, false).error == "requires_javascript")
+assert(extractArticle("<h1>Login</h1><form><input type=password></form>", site, false).error == "authentication")
+assert(extractArticle("<title>Just a moment...</title><script>init()</script>", site, false).error == "restricted")
+assert(extractArticle("<noscript>Enable JavaScript</noscript><article>本文</article>", site, false).error == "")
+assert(extractArticle("<p>Please enable JavaScript to continue.</p>", site, false).error == "requires_javascript")
+assert(extractArticle("<h1>会員ページ</h1><p>ログインが必要です。</p>", site, false).error == "authentication")
+assert(extractArticle("<p>Verify you are human.</p>", site, false).error == "restricted")
+foreach(guide in ["To enable JavaScript, open Settings.", "ログインが必要なページについて説明します。",
+  "A form may ask you to verify you are human."]) {
+  val content = extractArticle("<script src='metrics.js'></script><article><h1>Help</h1><p>" + guide + "</p></article>", site, false)
+  assert(content.error == "" && content.text.contains(guide))
+}
+assert(extractArticle("<form><input type=password></form><main>公開記事</main>", site, false).error == "")
+val chrome = extractArticle("<main><h1>Hello<a class='anchor-link' href='#top'>¶</a></h1>" +
+  "<div class='mw-portlet'><ul><li>Language</li></ul></div><svg/><p>Article</p></main>", site, false)
+assert(chrome.text == "Hello\n\nArticle" && chrome.links.isEmpty())
+// A page's theme can advertise a breadcrumb trail on the root elements.
+// Only the actual breadcrumb container should disappear.
+val themed = extractArticle("<html class='sidebar'><head><script src='metrics.js'></script></head>" +
+  "<body class='news breadcrumb topic'><div class='breadcrumb'>news / top</div>" +
+  "<main class='menu'><article role='main'><h1>記事</h1><p>本文。</p></article></main>" +
+  "<article hidden>draft</article></body></html>", site, false)
+assert(themed.error == "" && themed.text == "記事\n\n本文。")
+val base = extractArticle("<base href='/assets/'><a href='page.html'>Page</a>", site, false)
+assert(base.links[0].url == "https://example.org/assets/page.html")
+val malformed = extractArticle("<a href='http://[bad'>Broken</a><a href='#two'>Title<br>Summary", site, false)
+assert(malformed.links == [Link { title = "Title Summary"; url = site + "#two" }])
+val literal = findPassages(extractArticle("あ.*い.*う.*", site, true), ".*")
+assert(literal.size() == 3 && literal[0].offset == 1 && literal[2].offset == 7)
+val wide = extractArticle("<script>" + "if (a < b) run();".repeat(60000) + "</SCRIPT>" +
+  "<h1>資料</h1>" + "<p>日本語の本文 🚀 abc DEF 123 日本語</p>".repeat(12000) + "<p>完</p>", site, false)
+assert(wide.text.endsWith("\n\n完"))
+val repeated = findPassages(wide, "日本語")
+assert(repeated.size() == 20 && repeated[0].offset == 4 && repeated[19].heading == "資料")
+assert(findPassages(wide, "完")[0].offset == length(wide.text) - 1)
+// Heading metadata in a reply is capped separately from matching.
+val book = extractArticle("<h3>Section</h3>hello".repeat(12000) + "<h3>付録</h3><p>ISBN 123</p>", site, false)
+assert(findPassages(book, "ISBN")[0].heading == "付録")
+val longName = extractArticle("<h1>" + "題".repeat(3000) + "</h1><p>本文</p>", site, false)
+assert(length(longName.title) <= 1024 && length(longName.headings[0].text) <= 1024)
+assert(findPassages(longName, "本文")[0].offset == 3002)
+println("Article tests passed")

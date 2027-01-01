@@ -1,0 +1,103 @@
+module request
+
+import providers.{Query, validateQuery}
+import std.json
+
+export record Request {
+  command: String
+  query: Query
+  reads: Int
+  offset: Int
+  maxChars: Int
+  headings: Boolean
+  links: Boolean
+  find: String
+}
+
+val numericOptions = ["limit", "read", "page", "offset", "maxChars"]
+val switchOptions = ["headings", "links"]
+val searchOptions = ["query", "limit", "read", "engine", "domain", "lang", "page"]
+val sharedOptions = ["offset", "maxChars", "headings", "links", "find"]
+
+def stringParam(m: Map<String, Json>, key: String, fallback: String = ""): String =
+  Map#getOrElse(m, key, JStr(fallback)) match {
+    case JStr(s) => s
+    case _ => __fail("Expected a string for #{key}")
+  }
+
+def intParam(m: Map<String, Json>, key: String, fallback: Int): Int =
+  Map#getOrElse(m, key, JNum(long(fallback))) match {
+    case JNum(n) => {
+      if(n < 0L || n > 2097152L) __fail("Number out of range for #{key}")
+      int(n)
+    }
+    case _ => __fail("Expected an integer for #{key}")
+  }
+
+def flag(m: Map<String, Json>, key: String): Boolean =
+  Map#getOrElse(m, key, JBool(false)) match {
+    case JBool(on) => on
+    case _ => __fail("Expected a boolean for #{key}")
+  }
+
+// Both input paths validate the same JSON object. Unknown fields and types
+// are errors so that misspelled limits never turn into unexpected fetches.
+export def parseRequest(m: Map<String, Json>): Request = {
+  val command = stringParam(m, "command")
+  if(command != "search" && command != "read") __fail("Expected search or read")
+  val allowed = ["command", "id"] + sharedOptions + (if(command == "search") searchOptions else ["url"])
+  foreach(key in Map#keys(m)) if(!allowed.contains(key)) __fail("Unknown option for #{command}")
+  val text = stringParam(m, if(command == "search") "query" else "url")
+  if(trim(text) == "" || contains(text, "\u0000")) __fail("Expected a nonempty query or URL")
+  val query = Query {
+    text
+    page = intParam(m, "page", 1)
+    limit = intParam(m, "limit", 10)
+    engine = stringParam(m, "engine", "freeserp")
+    lang = stringParam(m, "lang", "auto")
+    domain = toLowerCase(stringParam(m, "domain"))
+  }
+  if(command == "search") validateQuery(query)
+  val reads = intParam(m, "read", 0)
+  if(reads > 10 || reads > query.limit) __fail("Use read 0..10, at most limit")
+  if(command == "search" && reads == 0 && sharedOptions.any((k) => Map#containsKey(m, k)))
+    __fail("Page options on search require --read N")
+  val maxChars = intParam(m, "maxChars", 12000)
+  if(maxChars < 1 || maxChars > 100000) __fail("Use maxChars 1..100000")
+  val find = stringParam(m, "find")
+  if(length(find) > 256 || (Map#containsKey(m, "find") && trim(find) == "")) __fail("Use find with 1..256 characters")
+  Request { command; query; reads; maxChars; find; offset = intParam(m, "offset", 0)
+    headings = flag(m, "headings"); links = flag(m, "links") }
+}
+
+export def parseArgs(argv: List<String>): Request = {
+  if(argv.isEmpty()) __fail("Missing command")
+  val command = argv[0]
+  mutable options = %["command": JStr(command)]
+  val words: Array<String> = Array#empty()
+  mutable i = 1
+  mutable literal = false
+  while(i < argv.size()) {
+    val arg = argv[i]
+    i += 1
+    if(!literal && arg == "--") literal = true
+    else if(!literal && startsWith(arg, "--")) {
+      val key = if(arg == "--max-chars") "maxChars" else substring(arg, 2, length(arg))
+      if(Map#containsKey(options, key)) __fail("Duplicate option")
+      if(switchOptions.contains(key)) options = Map#put(options, key, JBool(true))
+      else {
+        if(i >= argv.size() || !(numericOptions + ["engine", "lang", "domain", "find"]).contains(key))
+          __fail("Unknown option or missing value")
+        val value = argv[i]
+        i += 1
+        if(numericOptions.contains(key)) {
+          if(!String#isInt(value) || length(value) > 8) __fail("Invalid integer for #{key}")
+          options = Map#put(options, key, JNum(long(String#parseInt(value))))
+        } else options = Map#put(options, key, JStr(value))
+      }
+    } else words.push(arg)
+  }
+  if(command == "read" && words.size() != 1) __fail("Expected one URL for read")
+  val target = if(command == "search") "query" else "url"
+  parseRequest(Map#put(options, target, JStr(join(words.toList(), " "))))
+}

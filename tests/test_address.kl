@@ -20,6 +20,10 @@ check("Klassic", "https://duckduckgo.com/?q=Klassic")
 check("検索", "https://duckduckgo.com/?q=%E6%A4%9C%E7%B4%A2")
 check(" C++ & C# ", "https://duckduckgo.com/?q=C%2B%2B%20%26%20C%23")
 check("example.com tutorial", "https://duckduckgo.com/?q=example.com%20tutorial")
+assert(destination("Klassic 言語", "Google") == "https://www.google.com/search?q=Klassic%20%E8%A8%80%E8%AA%9E")
+assert(destination("C++", "Bing") == "https://www.bing.com/search?q=C%2B%2B")
+assert(destination("example.org", "Google") == "https://example.org")
+assert(destination("Krown", "unknown") == "https://duckduckgo.com/?q=Krown")
 
 foreach(input in [
   " ", "file:///C:/notes", "JaVaScRiPt:alert(1)", "data:text/html,test",

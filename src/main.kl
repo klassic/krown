@@ -1,14 +1,17 @@
 import std.gui
 import std.env.{getOrElse}
 import std.file.{append, temporaryDirectory}
-import std.result.{attempt}
+import std.result.{attempt, unwrapOr}
+import std.json.{encode}
 import std.bytes.{bytesOf}
 import std.encoding.{toBase64}
 import std.net.{listen}
-import std.http.{serveOn, respond}
+import std.http.{serveOn, respond, respondStream}
 import engine
 import address
 import bookmarks
+import preferences
+import browserdialogs
 
 val testing = args() == ["--smoke-test"]
 val profile = if(testing) {
@@ -16,12 +19,17 @@ val profile = if(testing) {
   if(dir == "") temporaryDirectory() else dir
 } else getOrElse("LOCALAPPDATA", Dir#home()) + "\\Krown"
 val bookmarkFile = profile + "/bookmarks.json"
+val historyFile = profile + "/history.json"
 val homeHtml = FileInput#embedded("assets/start.html")
 // NavigateToString raises NavigationStarting with this data URL and then
 // reports about:blank as its source. Allow only the bundled document.
 val homeUri = "data:text/html;charset=utf-8;base64," + toBase64(bytesOf(homeHtml))
 val newTitle = "新しいタブ"
 val accent = "#146579"
+
+record FindBar { line: Widget; query: Widget; count: Widget; previous: Widget; next: Widget }
+record Notice { line: Widget; message: Widget; retry: Widget }
+record Transfer { line: Widget; file: Widget; message: Widget; progress: Widget; cancel: Widget }
 
 // A document owns its toolbar and one WebView2 canvas. Document order can
 // change by dragging, so events are routed by canvas id, never tab index.
@@ -32,6 +40,11 @@ record Tab {
   forward: Widget
   refresh: Widget
   star: Widget
+  search: FindBar
+  zoom: Widget
+  downloads: Widget
+  transfer: Transfer
+  notice: Notice
   host: Widget
   pending: String
   url: String = ""
@@ -39,11 +52,16 @@ record Tab {
   loading: Boolean = false
   completed: Int = 0
   editing: Boolean = false
+  failedUrl: String = ""
+  download: String = ""
+  homeSearch: String = ""
 }
 
 mutable views: Map<Int, Tab> = %[]
+mutable settings = readSettings(profile)
 mutable saved: List<Bookmark> = []
-mutable recent: List<Bookmark> = []
+mutable recent: List<Bookmark> = if(settings.history)
+  unwrapOr(attempt(() => readBookmarks(historyFile).take(100)), []) else []
 mutable closedUrls: List<String> = []
 mutable exiting = false
 setTheme("light")
@@ -63,6 +81,31 @@ def update(tab: Tab): Unit = { views = Map#put(views, tab.host.id, tab) }
 def command(tab: Tab, action: String): Unit = webCommand(tab.host.id, action, "")
 def caption(tab: Tab): Unit = setText(win, text(tab.sheet) + "  —  Krown")
 
+def snapshot(): Session = Session {
+  urls = pages(book).map((sheet) => {
+    val tab = forPage(sheet)
+    if(tab.ready) tab.url else tab.pending
+  })
+  activeIndex = selected(book)
+}
+
+def configureSearch(tab: Tab): Unit = {
+  setPlaceholder(tab.field, "URL を入力、または #{settings.engine} で検索")
+  if(tab.ready && tab.url == "") {
+    // Only fixed, allow-listed engine names and endpoints enter this script.
+    val engine = encode(settings.engine)
+    val url = encode(searchEndpoint(settings.engine))
+    webCommand(tab.host.id, "homeSearch", "window.krownSearch(#{engine}, #{url})")
+  }
+}
+
+def changeSettings(next: Settings): Unit = {
+  saveSettings(profile, next)
+  settings = next
+  if(next.history) saveLinks(historyFile, recent)
+  foreach((id, tab) in views) configureSearch(tab)
+}
+
 def selectAddress(tab: Tab): Unit = {
   focus(tab.field)
   selectAll(tab.field)
@@ -76,8 +119,14 @@ def activateTab(): Unit = {
 
 def exitBrowser(): Unit = if(!exiting) {
   exiting = true
-  webShutdown()
+  if(settings.restore) {
+    attempt(() => saveSession(profile, snapshot())) match {
+      case Ok(_) => ()
+      case Err(reason) => alertError(win, "タブを保存できませんでした", reason)
+    }
+  }
   close(win)
+  webShutdown()
 }
 
 def closeTab(sheet: Widget): Unit = {
@@ -85,7 +134,6 @@ def closeTab(sheet: Widget): Unit = {
     val tab = forPage(sheet)
     val id = tab.host.id
     if(isWebUrl(tab.url)) closedUrls = cons(tab.url)(closedUrls.take(19))
-    webClose(id)
     views = Map#remove(views, id)
     remove(sheet)
     activateTab()
@@ -109,7 +157,7 @@ def openUrl(tab: Tab, url: String, keepInput: Boolean = false): Unit = {
 
 def submit(tab: Tab): Unit = {
   val input = trim(text(tab.field))
-  val url = destination(input)
+  val url = destination(input, settings.engine)
   if(url != "") openUrl(tab, url)
   else if(input != "") {
     messageBar(win, "アドレスを確認してください。HTTP と HTTPS に対応しています。", "warning", seconds = 4)
@@ -135,23 +183,73 @@ def bookmark(tab: Tab): Unit = if(isWebUrl(tab.url)) {
   }
 }
 
-def showLinks(anchor: Widget, title: String, entries: List<Bookmark>, empty: String): Unit = {
-  val panel = popup(anchor).padding(12).spacing(8)
-  label(panel, title).font(11, true)
-  if(entries.isEmpty()) {
-    label(panel, empty).color("muted")
-    ()
+def changeLink(history: Boolean, original: String, title: String, url: String): Unit = {
+  if(history) {
+    val next = editLink(recent, original, title, url)
+    if(settings.history) saveLinks(historyFile, next)
+    recent = next
   } else {
-    val items = entries.map((entry) => entry.title + "    " + entry.url)
-    val lines = listBox(panel, items, (i) => {
-      if(i >= 0 && i < entries.size()) {
-        close(panel)
-        openUrl(currentTab(), entries[i].url)
-      }
-    }).width(440).height(34 * min(entries.size(), 10) + 6)
-    setAccessibleName(lines, title)
+    val next = editLink(readBookmarks(bookmarkFile), original, title, url)
+    saveLinks(bookmarkFile, next)
+    saved = next
+    foreach((id, tab) in views) refreshStar(tab)
   }
-  show(panel)
+}
+
+def links(history: Boolean): LinkDialog = {
+  val title = if(!history) "ブックマーク" else if(settings.history) "閲覧履歴" else "今回の閲覧履歴"
+  makeLinks(win, title, () => if(history) recent else saved,
+    (old, name, url) => changeLink(history, old, name, url), (url) => openUrl(currentTab(), url))
+}
+
+def closeFind(tab: Tab): Unit = {
+  command(tab, "findStop")
+  setVisible(tab.search.line, false)
+  setText(tab.search.count, "")
+}
+
+def beginFind(tab: Tab): Unit = {
+  val query = text(tab.search.query)
+  if(query == "") {
+    command(tab, "findStop")
+    setText(tab.search.count, "")
+  } else {
+    webCommand(tab.host.id, "find", query)
+  }
+}
+
+def showFind(tab: Tab): Unit = {
+  setVisible(tab.search.line)
+  focus(tab.search.query)
+  selectAll(tab.search.query)
+  beginFind(tab)
+}
+
+def nextMatch(tab: Tab, backwards: Boolean): Unit = {
+  if(!isVisible(tab.search.line) || text(tab.search.query) == "") showFind(tab)
+  else command(tab, if(backwards) "findPrev" else "findNext")
+}
+
+def retry(tab: Tab): Unit = {
+  setVisible(tab.notice.line, false)
+  if(isWebUrl(tab.failedUrl)) openUrl(tab, tab.failedUrl) else command(tab, "reload")
+}
+
+def visited(tab: Tab): Unit = {
+  if(tab.url == "") configureSearch(tab)
+  else if(isWebUrl(tab.url)) {
+    val item = Bookmark { title = text(tab.sheet); url = tab.url }
+    recent = cons(item)(recent.filter((entry) => entry.url != tab.url).take(99))
+    if(settings.history) {
+      attempt(() => saveLinks(historyFile, recent)) match {
+        case Ok(_) => ()
+        case Err(_) => {
+          messageBar(win, "閲覧履歴を保存できませんでした。", "warning", seconds = 5)
+          ()
+        }
+      }
+    }
+  }
 }
 
 def keyAction(key: String): Unit = {
@@ -166,6 +264,15 @@ def keyAction(key: String): Unit = {
     case "Ctrl+W" => closeTab(tab.sheet)
     case "Ctrl+L" => selectAddress(tab)
     case "Ctrl+D" => bookmark(tab)
+    case "Ctrl+H" => showDialog(links(true).panel)
+    case "Ctrl+Shift+O" => showDialog(links(false).panel)
+    case "Ctrl+J" => command(tab, "downloads")
+    case "Ctrl+F" => showFind(tab)
+    case "F3" => nextMatch(tab, false)
+    case "Shift+F3" => nextMatch(tab, true)
+    case "Ctrl++" => command(tab, "zoomIn")
+    case "Ctrl+-" => command(tab, "zoomOut")
+    case "Ctrl+0" => command(tab, "zoomReset")
     case "Alt+Left" => command(tab, "back")
     case "Alt+Right" => command(tab, "forward")
     case "Alt+Home" => openUrl(tab, "")
@@ -174,9 +281,12 @@ def keyAction(key: String): Unit = {
         setText(tab.field, tab.url)
         update(tab.copy(editing = false))
         selectAll(tab.field)
+      } else if(isVisible(tab.search.line)) {
+        closeFind(tab)
+        command(tab, "focus")
       } else command(tab, "stop")
     }
-    case "F5" | "Ctrl+R" => command(tab, "reload")
+    case "F5" | "Ctrl+R" => retry(tab)
     case "Ctrl+Tab" | "Ctrl+Shift+Tab" => {
       val count = Map#size(views)
       val delta = if(key == "Ctrl+Tab") 1 else -1
@@ -190,6 +300,46 @@ def keyAction(key: String): Unit = {
 def tool(bar: Widget, icon: String, title: String): Widget =
   button(bar, "").icon(icon).flat().width(34).height(34).tooltip(title)
 
+def findBar(sheet: Widget): FindBar = {
+  val line = row(sheet).padding(6).spacing(6)
+  spacer(line)
+  val query = textField(line).width(250).placeholder("ページ内を検索")
+  setAccessibleName(query, "ページ内を検索")
+  setLimit(query, 1024)
+  val count = label(line, "").width(88).color("muted")
+  val previous = tool(line, "up", "前の一致  (Shift+F3)")
+  val next = tool(line, "down", "次の一致  (F3)")
+  val dismiss = tool(line, "close", "検索を終了  (Esc)")
+  onEdit(query, (value) => beginFind(forPage(sheet)))
+  onEnter(query, () => nextMatch(forPage(sheet), false))
+  onClick(previous, () => nextMatch(forPage(sheet), true))
+  onClick(next, () => nextMatch(forPage(sheet), false))
+  onClick(dismiss, () => { closeFind(forPage(sheet)); command(forPage(sheet), "focus") })
+  setVisible(line, false)
+  FindBar { line; query; count; previous; next }
+}
+
+def noticeBar(sheet: Widget): Notice = {
+  val line = row(sheet).padding(8).spacing(6)
+  val message = label(line, "").grow().color("warning")
+  val again = button(line, "再試行", () => retry(forPage(sheet))).icon("refresh")
+  onClick(tool(line, "close", "閉じる"), () => setVisible(line, false))
+  setVisible(line, false)
+  Notice { line; message; retry = again }
+}
+
+def transferBar(sheet: Widget): Transfer = {
+  val line = row(sheet).padding(6).spacing(8)
+  val file = label(line, "").grow().width(170)
+  val message = label(line, "").color("muted")
+  val progress = label(line, "").width(74)
+  val cancel = button(line, "中止", () => command(forPage(sheet), "cancelDownload"))
+  button(line, "一覧", () => command(forPage(sheet), "downloads"))
+  onClick(tool(line, "close", "閉じる"), () => setVisible(line, false))
+  setVisible(line, false)
+  Transfer { line; file; message; progress; cancel }
+}
+
 def addTab(url: String): Unit = {
   val sheet = page(book, "読み込み中…").padding(0).spacing(0).icon("home")
   val bar = row(sheet).padding(8).spacing(4)
@@ -198,26 +348,39 @@ def addTab(url: String): Unit = {
   val refresh = tool(bar, "refresh", "再読み込み  (F5)")
   val home = tool(bar, "home", "ホーム  (Alt+Home)")
   val field = textField(bar, url).grow().height(34).minWidth(180).font(11, false)
-  setPlaceholder(field, "URL を入力、または DuckDuckGo で検索")
   setAccessibleName(field, "アドレスと検索  (Ctrl+L)")
   setLimit(field, 32768)
   val go = tool(bar, "right", "移動  (Enter)").color(accent)
   val star = tool(bar, "star", "ブックマークに追加  (Ctrl+D)").enabled(false)
   val favorites = tool(bar, "folder", "ブックマーク")
-  val history = tool(bar, "clock", "このセッションの履歴")
+  val history = tool(bar, "clock", "閲覧履歴  (Ctrl+H)")
+  val find = tool(bar, "search", "ページ内を検索  (Ctrl+F)")
+  val zoom = menuButton(bar, "100%").flat().width(76).height(34).tooltip("拡大・縮小")
+  menuItem(zoom, "拡大   Ctrl + ＋", () => keyAction("Ctrl++"))
+  menuItem(zoom, "縮小   Ctrl + －", () => keyAction("Ctrl+-"))
+  menuItem(zoom, "標準に戻す   Ctrl + 0", () => keyAction("Ctrl+0"))
+  val downloads = tool(bar, "download", "ダウンロード  (Ctrl+J)")
+  val prefs = tool(bar, "settings", "検索と保存の設定")
+  val search = findBar(sheet)
+  val notice = noticeBar(sheet)
   val host = canvas(sheet, 400, 230).grow()
+  val transfer = transferBar(sheet)
   clear(host, "card")
   drawText(host, 26, 24, "読み込み中…", 11, "muted")
   setAccessibleName(host, "Web ページ")
   val id = host.id
-  update(Tab { sheet; field; back; forward; refresh; star; host; pending = url })
+  update(Tab { sheet; field; back; forward; refresh; star; search; zoom; downloads; transfer; notice; host; pending = url })
+  configureSearch(views[id])
   onClick(back, () => command(views[id], "back"))
   onClick(forward, () => command(views[id], "forward"))
-  onClick(refresh, () => command(views[id], if(views[id].loading) "stop" else "reload"))
+  onClick(refresh, () => if(views[id].loading) command(views[id], "stop") else retry(views[id]))
   onClick(home, () => openUrl(views[id], ""))
   onClick(star, () => bookmark(views[id]))
-  onClick(favorites, () => showLinks(favorites, "ブックマーク", saved, "☆ または Ctrl+D でページを追加できます"))
-  onClick(history, () => showLinks(history, "このセッションの履歴", recent, "履歴はまだありません"))
+  onClick(favorites, () => keyAction("Ctrl+Shift+O"))
+  onClick(history, () => keyAction("Ctrl+H"))
+  onClick(find, () => showFind(views[id]))
+  onClick(downloads, () => command(views[id], "downloads"))
+  onClick(prefs, () => showDialog(makeSettings(win, settings, changeSettings).panel))
   onClick(go, () => submit(views[id]))
   onEnter(field, () => submit(views[id]))
   onEdit(field, (input) => update(views[id].copy(editing = true)))
@@ -229,13 +392,18 @@ def addTab(url: String): Unit = {
     }
   })
   showPage(sheet)
-  webCreate(id)
+  webCreate(id, nativeCanvas(host).handle)
+  onNativeCanvasChanged(host, (state) => {
+    webBounds(id, state.width, state.height, if(state.visible) 1 else 0)
+  })
+  onNativeCanvasClosing(host, () => webClose(id))
   activateTab()
 }
 
 def reportFailure(reason: String): Unit = {
   if(testing) {
     append(profile + "/test.log", "FAILED: " + reason + "\n")
+    webShutdown()
     Process#exit(1)
   } else {
     alertError(win, "WebView2 を起動できませんでした", reason + "\nMicrosoft Edge WebView2 Runtime を確認してください。")
@@ -263,15 +431,56 @@ def receive(tab: Tab, kind: String, value: String): Unit = {
     case "forward" => setEnabled(tab.forward, value == "1")
     case "loading" => {
       val busy = value == "1"
-      update(tab.copy(loading = busy, completed = tab.completed + (if(busy) 0 else 1)))
+      if(busy) {
+        setVisible(tab.notice.line, false)
+        if(isVisible(tab.search.line)) closeFind(tab)
+      }
+      update(tab.copy(loading = busy, completed = tab.completed + (if(busy) 0 else 1),
+        failedUrl = if(busy) "" else tab.failedUrl))
       setIcon(tab.refresh, if(busy) "close" else "refresh")
       setTooltip(tab.refresh, if(busy) "読み込みを中止" else "再読み込み  (F5)")
       // Downloads and cancelled loads may finish without a SourceChanged.
       if(!busy && !tab.editing && text(tab.field) != tab.url) setText(tab.field, tab.url)
-      if(!busy && isWebUrl(tab.url)) {
-        val item = Bookmark { title = text(tab.sheet); url = tab.url }
-        recent = cons(item)(recent.filter((entry) => entry.url != tab.url).take(99))
+    }
+    case "visited" => visited(tab)
+    case "homeSearch" => update(tab.copy(homeSearch = value))
+    case "matches" => if(isVisible(tab.search.line) && text(tab.search.query) != "") setText(tab.search.count, value)
+    case "zoom" => setText(tab.zoom, value)
+    case "filename" => {
+      setText(tab.transfer.file, value)
+      setTooltip(tab.transfer.file, value)
+    }
+    case "progress" => if(tab.download == "started") setText(tab.transfer.progress, value)
+    case "download" => {
+      // Attaching a file cancels the pending page transition. Some runtimes
+      // report it as a connection failure just before DownloadStarting.
+      if(value == "started") setVisible(tab.notice.line, false)
+      update(tab.copy(download = value, failedUrl = if(value == "started") "" else tab.failedUrl))
+      val state = value match {
+        case "started" => "ダウンロード中"
+        case "completed" => "ダウンロード完了"
+        case "canceled" => "ダウンロードを中止しました"
+        case _ => "ダウンロード中断"
       }
+      setText(tab.transfer.message, state)
+      setText(tab.transfer.progress, if(value == "completed") "100%" else "")
+      setVisible(tab.transfer.cancel, value == "started")
+      setVisible(tab.transfer.line)
+      setTooltip(tab.downloads, state + "  (Ctrl+J)")
+      setColor(tab.downloads, if(value == "completed") "success" else if(value == "started") "accent" else "warning")
+    }
+    case "unsupported" => if(active(tab)) {
+      messageBar(win, "この機能を使うには WebView2 ランタイムを更新してください。", "warning", seconds = 5)
+      ()
+    }
+    case "renderer" | "failed" | "stopped" => {
+      val reason = if(kind == "renderer") "ページの描画プロセスが終了しました。"
+        else if(kind == "stopped") "ページの読み込みを中止しました。"
+        else "ページを読み込めませんでした。接続を確認してください。"
+      update(tab.copy(failedUrl = value, loading = false))
+      setIcon(tab.refresh, "refresh")
+      setText(tab.notice.message, reason)
+      setVisible(tab.notice.line)
     }
     case "popup" => if(isWebUrl(value)) addTab(value)
     case "blocked" | "rejected" => {
@@ -299,21 +508,26 @@ def pollEngine(): Unit = {
   }
 }
 
+def restoreTabs(session: Session): Unit = {
+  foreach(url in session.urls) addTab(url)
+  select(book, session.activeIndex)
+  activateTab()
+}
+
 Dir#mkdirs(profile)
 if(testing) onFailure(reportFailure)
 onClose(win, exitBrowser)
 onClosePage(book, closeTab)
 onNewPage(book, () => addTab(""))
-foreach(key in ["Ctrl+L", "Ctrl+T", "Ctrl+Shift+T", "Ctrl+W", "Ctrl+D", "Ctrl+R", "Alt+Left", "Alt+Right", "Alt+Home", "F5", "Escape"]) {
+foreach(key in ["Ctrl+L", "Ctrl+T", "Ctrl+Shift+T", "Ctrl+W", "Ctrl+D", "Ctrl+R", "Alt+Left", "Alt+Right", "Alt+Home", "F5", "Escape",
+  "Ctrl+H", "Ctrl+Shift+O", "Ctrl+F", "F3", "Shift+F3", "Ctrl++", "Ctrl+-", "Ctrl+0", "Ctrl+J"]) {
   shortcut(win, key, () => keyAction(key))
 }
-attempt(() => readBookmarks(bookmarkFile)) match {
-  case Ok(entries) => saved = entries
-  case Err(reason) => alertError(win, "ブックマークを読み込めませんでした", reason)
-}
+saved = unwrapOr(attempt(() => readBookmarks(bookmarkFile)), [])
 webInit(profile + "\\WebView2", homeUri)
-val initial = if(testing || args().isEmpty()) "" else destination(join(args(), " "))
-addTab(initial)
+if(!testing && args().isEmpty() && settings.restore) {
+  restoreTabs(readSession(profile))
+} else addTab(if(testing || args().isEmpty()) "" else destination(join(args(), " "), settings.engine))
 every(win, 32, pollEngine)
 if(testing) {
   attempt(smokeTest) match {
@@ -336,23 +550,68 @@ def smokeTest(): Unit = {
   val listener = listen(0)
   val base = "http://127.0.0.1:#{listener.port}"
   thread(() => serveOn(listener, (request) => {
-    val html = if(request.path == "/first")
-      "<script>document.title='一枚目';history.replaceState(null,'','/first#js')</script>"
-    else "<title>二枚目</title>"
-    respond(200, html, "text/html; charset=utf-8")
+    if(request.path == "/download") {
+      respond(200, "Krown smoke", "text/plain").withHeader("Content-Disposition", "attachment; filename=krown-smoke.txt")
+    } else if(request.path == "/transfer") {
+      respondStream(200, "text/plain", (out) => {
+        foreach(n in range(0, 100)) { out.write("x".repeat(4096)); sleep(50) }
+      }).withHeader("Content-Disposition", "attachment; filename=transfer.txt").withHeader("Content-Length", "409600")
+    } else {
+      val html = if(request.path == "/first")
+        "<script>document.title='一枚目';history.replaceState(null,'','/first#js')</script><p>花火</p><p>花火</p>"
+        else "<title>二枚目</title>"
+      respond(200, html, "text/html; charset=utf-8")
+    }
   }, threads = 2))
   show(win)
   waitFor("start page", () => currentTab().completed > 0 && text(win).startsWith(newTitle))
   val first = currentTab()
+  waitFor("home form", () => currentTab().homeSearch == encode(searchEndpoint("DuckDuckGo")))
+  val prefs = makeSettings(win, settings, changeSettings)
+  show(prefs.panel)
+  choose(prefs.engines, 2)
+  click(prefs.history)
+  click(prefs.restore)
+  click(prefs.apply)
+  step(false)
+  waitFor("new home search engine", () => currentTab().homeSearch == encode(searchEndpoint("Bing")))
+  assert(readSettings(profile) == settings && settings.restore && settings.history)
   setText(first.field, base + "/first")
   pressKey(first.field, "Enter")
   waitFor("JavaScript and URL change", () => text(first.sheet) == "一枚目" && text(first.field) == base + "/first#js" && !currentTab().loading)
+  pressKey(win, "Ctrl+F")
+  step(false)
+  assert(isVisible(first.search.line))
+  insertText(first.search.query, "花火")
+  // The selection in WebView2 determines which occurrence is active first.
+  waitFor("find", () => ["1 / 2", "2 / 2"].contains(text(first.search.count)))
+  val initial = text(first.search.count)
+  val other = if(initial == "1 / 2") "2 / 2" else "1 / 2"
+  pressKey(win, "F3")
+  waitFor("find next", () => text(first.search.count) == other)
+  click(first.search.previous)
+  waitFor("find previous", () => text(first.search.count) == initial)
+  click(first.search.next)
+  waitFor("next button", () => text(first.search.count) == other)
+  pressKey(win, "Shift+F3")
+  waitFor("previous shortcut", () => text(first.search.count) == initial)
+  closeFind(first)
+  pressKey(win, "Ctrl++")
+  waitFor("zoom in", () => text(first.zoom) == "110%")
+  pressKey(win, "Ctrl+-")
+  waitFor("zoom out", () => text(first.zoom) == "100%")
+  receive(currentTab(), "key", "Ctrl+-")
+  waitFor("zoom out from page", () => text(first.zoom) == "90%")
+  receive(currentTab(), "key", "Ctrl+0")
+  waitFor("reset zoom from page", () => text(first.zoom) == "100%")
   click(first.star)
   step(false)
   assert(hasBookmark(readBookmarks(bookmarkFile), base + "/first#js"))
+  checkLinks(false, bookmarkFile, base + "/first#js")
   setText(first.field, base + "/second")
   pressKey(first.field, "Enter")
   waitFor("second page", () => text(first.sheet) == "二枚目" && isEnabled(first.back) && !currentTab().loading)
+  checkLinks(true, historyFile, base + "/first#js")
   click(first.back)
   waitFor("back", () => text(first.sheet) == "一枚目" && isEnabled(first.forward) && !currentTab().loading)
   click(first.forward)
@@ -377,6 +636,90 @@ def smokeTest(): Unit = {
   pressKey(win, "Ctrl+Shift+T")
   waitFor("reopen closed tab", () => Map#size(views) == 2 && currentTab().url == base + "/second" && currentTab().completed > 0)
   assert(text(currentTab().sheet) == "二枚目")
+  val session = snapshot()
+  saveSession(profile, session)
+  assert(readSession(profile) == session)
+  restartTabs()
+  waitFor("restored tab", () => currentTab().completed > 0 && text(currentTab().sheet) == "二枚目")
+  assert(snapshot() == session)
+  // Exercise the renderer-exit UI without killing any WebView2 process.
+  val page = currentTab()
+  receive(page, "renderer", "")
+  assert(isVisible(page.notice.line))
+  pressKey(win, "Ctrl+Tab")
+  waitFor("unaffected tab", () => !active(page) && currentTab().url == "")
+  pressKey(win, "Ctrl+Tab")
+  waitFor("failed tab", () => active(page))
+  click(page.notice.retry)
+  waitFor("reload after renderer failure", () => currentTab().completed > page.completed)
+  assert(!isVisible(page.notice.line))
+  checkConnection()
+  checkDownloads(base)
+  FileOutput#write(profile + "/session.json", "broken")
+  restartTabs()
+  waitFor("new tab after corrupt session", () => currentTab().completed > 0 && text(currentTab().sheet) == newTitle)
+  assert(Map#size(views) == 1 && currentTab().url == "")
+  changeSettings(Settings {})
+  assert(!FileOutput#exists(historyFile) && !FileOutput#exists(profile + "/session.json"))
   listener.close()
   append(profile + "/test.log", "PASS\n")
+}
+
+def restartTabs(): Unit = {
+  foreach(sheet in pages(book)) {
+    val id = forPage(sheet).host.id
+    views = Map#remove(views, id)
+    remove(sheet)
+  }
+  restoreTabs(readSession(profile))
+}
+
+def checkLinks(history: Boolean, path: String, url: String): Unit = {
+  val editor = links(history)
+  show(editor.panel)
+  insertText(editor.query, "FIRST")
+  step(false)
+  assert(text(editor.url) == url)
+  setText(editor.title, "名称変更")
+  click(editor.save)
+  step(false)
+  assert(readBookmarks(path).any((entry) => entry.title == "名称変更" && entry.url == url))
+  click(editor.erase)
+  step(false)
+  assert(!hasBookmark(readBookmarks(path), url))
+  close(editor.panel)
+}
+
+def checkConnection(): Unit = {
+  val tab = currentTab()
+  val offline = listen(0)
+  val port = offline.port
+  offline.close()
+  val address = "http://127.0.0.1:#{port}/retry"
+  openUrl(tab, address)
+  waitFor("connection error", () => isVisible(tab.notice.line) && currentTab().failedUrl == address)
+  val online = listen(port)
+  thread(() => serveOn(online, (request) => respond(200, "<title>復旧</title>", "text/html; charset=utf-8"), threads = 1))
+  click(tab.notice.retry)
+  waitFor("retry", () => !isVisible(tab.notice.line) && text(tab.sheet) == "復旧" && !currentTab().loading)
+  online.close()
+}
+
+def checkDownloads(base: String): Unit = {
+  val tab = currentTab()
+  val target = profile + "\\smoke.txt"
+  webCommand(tab.host.id, "testDownload", target)
+  openUrl(tab, base + "/download")
+  waitFor("download", () => currentTab().download == "completed")
+  assert(FileInput#readAll(target) == "Krown smoke")
+  assert(!isVisible(tab.notice.line))
+  webCommand(tab.host.id, "testDownload", profile + "\\transfer.txt")
+  openUrl(currentTab(), base + "/transfer")
+  waitFor("download progress", () => currentTab().download == "started" && text(tab.transfer.progress) != "")
+  click(tab.transfer.cancel)
+  waitFor("download cancel", () => currentTab().download == "canceled")
+  assert(!isVisible(tab.notice.line))
+  pressKey(win, "Ctrl+J")
+  step(false)
+  pollEngine()
 }

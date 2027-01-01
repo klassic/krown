@@ -1,0 +1,72 @@
+import transport.{decodeResponse, decodeTransfer, fetchPublic, publicAddress}
+import std.bytes.{rawText}
+import std.encoding.{fromHex}
+
+foreach(ip in [
+  "0.0.0.0", "10.0.0.2", "100.64.0.1", "100.127.255.255", "127.0.0.1",
+  "169.254.169.254", "168.63.129.16", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+  "192.0.0.1", "192.0.2.123", "192.88.99.1", "198.18.0.1", "198.19.255.255",
+  "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255", "0177.0.0.1",
+  "127.1", "2130706433", "::", "::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1",
+  "fc00::1", "fd00::1", "fe80::1", "ff02::1", "2001::1", "2001:db8::1",
+  "2002:7f00:1::1", "3fff:fff::1"
+]) {
+  if(publicAddress(ip)) __fail("Unexpectedly public #{ip}")
+}
+foreach(ip in ["8.8.8.8", "1.1.1.1", "100.128.0.1", "172.32.0.1", "2606:4700:4700::1111"]) {
+  if(!publicAddress(ip)) __fail("Unexpectedly blocked #{ip}")
+}
+foreach(url in [
+  "file:///C:/Windows/win.ini", "ftp://example.org/a", "https://u:p@example.org/",
+  "https://localhost", "http://test.localhost/", "https://server.internal/",
+  "http://127.0.0.1/", "http://0177.0.0.1/", "http://127.1/", "http://0x7f000001/",
+  "http://[::1]/", "http://[fe80::1%25eth0]/", "http://[::ffff:127.0.0.1]/",
+  "http://１２７．０．０．１/", "http://0x7f.0.0.1/", "http://local.test.localhost/",
+  "http://169.254.169.254/", "http://example.org:0/", "http://example.org/\n--config",
+  "https://test.local/", "https://example.org/\"-o", "https://example.org\\@other.org"
+]) {
+  if(fetchPublic(url).error != "blocked_url") __fail("Unexpectedly allowed #{url}")
+}
+
+val source = "https://example.org/"
+val ip = "1.1.1.1"
+val body = "first line\n301\ntext/html\nhttps://example.net/\n8.8.8.8"
+val raw = body + "\n200\ntext/plain\n\n" + ip
+assert(decodeTransfer(source, ip, raw, 0).body == body)
+assert(decodeTransfer(source, "8.8.8.8", raw, 0).error == "blocked_url")
+assert(decodeTransfer(source, ip, "broken", 0).error == "network")
+def redirect(url: String, hops: Int = 0) =
+  decodeTransfer(source, ip, "redirect\n302\ntext/html\n" + url + "\n" + ip, hops)
+assert(redirect("https://example.net/").url == "https://example.net/")
+assert(redirect("https://example.net/", 5).error == "redirect_limit")
+assert(redirect("http://localhost/").error == "blocked_url")
+assert(redirect("http://127.0.0.1/").error == "blocked_url")
+assert(redirect("http://[::ffff:192.168.1.1]/").error == "blocked_url")
+assert(redirect("file:///private").error == "blocked_url")
+assert(redirect("https://例え.テスト/").url == "https://xn--r8jz45g.xn--zckzah/")
+assert(fetchPublic(source, ["X-Subscription-Token: stub"]).error == "blocked_url")
+assert(fetchPublic("https://api.search.brave.com/", ["Accept: text/plain\r\nHost: bad"]).error == "blocked_url")
+assert(decodeResponse(source, 200, "text/html; charset=UTF-8", "日本語").body == "日本語")
+assert(decodeResponse(source, 200, "text/plain", "\ufeff雪").body == "雪")
+val utf8 = "雪".repeat(1500)
+assert(decodeResponse(source, 200, "text/html", utf8).body == utf8)
+val sjis = rawText(fromHex("93fa967b8cea"))
+assert(decodeResponse(source, 200, "Text/HTML; CHARSET=\"Shift_JIS\"", sjis).body == "日本語")
+val prefix = "<meta charset='windows-31j'>"
+assert(decodeResponse(source, 200, "text/html", prefix + sjis).body == prefix + "日本語")
+val xml = "<?xml version=\"1.0\" encoding=\"EUC-JP\"?>"
+assert(decodeResponse(source, 200, "text/xml", xml + rawText(fromHex("c6fccbdcb8ec"))).body == xml + "日本語")
+assert(decodeResponse(source, 200, "text/html; charset=windows-1252", rawText(fromHex("80"))).body == "€")
+assert(decodeResponse(source, 200, "text/plain", sjis).error == "encoding")
+assert(decodeResponse(source, 200, "text/plain; charset=unknown", "abc").error == "encoding")
+assert(decodeResponse(source, 200, "text/html", "a\u0000b").error == "encoding")
+assert(decodeResponse(source, 200, "text/plain", "a".repeat(2097153)).error == "too_large")
+assert(decodeResponse(source, 200, "application/pdf", "").error == "unsupported_type")
+assert(decodeResponse(source, 200, "application/json", "{}").body == "{}")
+assert(decodeResponse(source, 200, "application/rss+xml", "<rss/>").body == "<rss/>")
+assert(decodeResponse(source, 401, "text/html", "").error == "authentication")
+assert(decodeResponse(source, 403, "text/html", "").error == "restricted")
+assert(decodeResponse(source, 429, "text/html", "").error == "restricted")
+assert(decodeResponse(source, 408, "text/html", "").error == "timeout")
+assert(decodeResponse(source, 404, "text/html", "").error == "http_error")
+println("Transport tests passed")

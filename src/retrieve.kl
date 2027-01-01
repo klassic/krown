@@ -1,0 +1,128 @@
+module retrieve
+
+import request
+import providers
+import transport.{Fetch}
+import article
+import std.time.{nowIso}
+import std.json
+import std.result.{attempt}
+import std.url.{parseUrl}
+import std.env.{getOrElse}
+
+export record Reply { exitCode: Int; data: Json }
+record PageResult { error: String; data: Json }
+
+def exitCode(reason: String): Int = reason match {
+  case "usage" | "invalid_json" => 2
+  case "network" | "http_error" | "engine_unavailable" => 4
+  case "timeout" => 5
+  case "restricted" => 6
+  case "authentication" => 7
+  case "format_changed" => 8
+  case "no_content" | "requires_javascript" | "unsupported_type" | "encoding" => 9
+  case "blocked_url" | "redirect_limit" | "too_large" => 10
+  case _ => 1
+}
+
+export def failure(reason: String, message: String = "", httpStatus: Int = 0): Reply = {
+  val code = exitCode(reason)
+  Reply { exitCode = code; data = JObj(%[
+    "status": JStr("error"), "error": JStr(reason), "exitCode": JNum(long(code)),
+    "message": JStr(message), "httpStatus": JNum(long(httpStatus))
+  ]) }
+}
+
+def badPage(url: String, finalUrl: String, reason: String, status: Int): PageResult =
+  PageResult { error = reason; data = JObj(%[
+    "status": JStr("error"), "error": JStr(reason), "url": JStr(url),
+    "finalUrl": JStr(finalUrl), "httpStatus": JNum(long(status)), "fetchedAt": JStr(nowIso())
+  ]) }
+
+def readOne(r: Request, url: String, get: (String, List<String>) => Fetch): PageResult = {
+  val f = get(url, [])
+  if(f.error != "") return badPage(url, f.url, f.error, f.status)
+  val html = f.mime == "text/html" || f.mime == "application/xhtml+xml"
+  val doc = extractArticle(f.body, f.url, !html)
+  if(doc.error != "") return badPage(url, f.url, doc.error, f.status)
+  val n = length(doc.text)
+  val from = min(r.offset, n)
+  val end = min(from + r.maxChars, n)
+  mutable data = %[
+    "status": JStr("ok"), "url": JStr(url), "finalUrl": JStr(f.url), "httpStatus": JNum(long(f.status)),
+    "fetchedAt": JStr(nowIso()), "title": JStr(doc.title), "text": JStr(substring(doc.text, from, end)),
+    "totalChars": JNum(long(n)), "offset": JNum(long(from)), "truncated": JBool(end < n),
+    "nextOffset": (if(end < n) JNum(long(end)) else JNull)
+  ]
+  if(r.headings) data = Map#put(data, "headings", toJson(doc.headings.take(1024)))
+  if(r.links) data = Map#put(data, "links", toJson(doc.links))
+  if(r.find != "") {
+    val matches = findPassages(doc, r.find).map((part) => JObj(%[
+      "url": JStr(f.url), "heading": JStr(part.heading), "text": JStr(part.text), "offset": JNum(long(part.offset))
+    ]))
+    data = Map#put(data, "matches", JArr(matches))
+  }
+  PageResult { error = ""; data = JObj(data) }
+}
+
+// Each document is independent. Preserve successful results on transport or
+// parsing errors, and never pass API credentials to the destination pages.
+def readSafely(r: Request, url: String, get: (String, List<String>) => Fetch): PageResult =
+  attempt(() => readOne(r, url, get)) match {
+    case Ok(page) => page
+    case Err(_) => badPage(url, "", "internal", 0)
+  }
+
+def readResults(r: Request, results: SearchPage, get: (String, List<String>) => Fetch): Reply = {
+  val q = r.query
+  val rows: Array<Json> = Array#empty()
+  mutable success = 0
+  mutable failed = 0
+  mutable restricted: Set<String> = %()
+  foreach(hit in results.hits) {
+    mutable row = %["rank": JNum(long(hit.rank)), "title": JStr(hit.title), "url": JStr(hit.url), "snippet": JStr(hit.snippet)]
+    if(rows.size() < r.reads) {
+      val host = parseUrl(hit.url).host
+      val page = if(Set#contains(restricted, host)) badPage(hit.url, "", "restricted", 0)
+        else readSafely(r, hit.url, get)
+      if(page.error == "restricted") restricted = Set#add(restricted, host)
+      if(page.error == "") success += 1 else failed += 1
+      row = Map#put(row, "page", page.data)
+    }
+    rows.push(JObj(row))
+  }
+  val status = if(failed > 0) "partial" else if(rows.isEmpty()) "empty" else "ok"
+  val code = if(failed > 0) 3 else 0
+  Reply { exitCode = code; data = JObj(%[
+    "status": JStr(status), "exitCode": JNum(long(code)), "engine": JStr(q.engine),
+    "query": JStr(q.text), "domain": JStr(q.domain), "page": JNum(long(q.page)),
+    "nextPage": (if(results.more) JNum(long(q.page + 1)) else JNull),
+    "count": JNum(long(rows.size())), "readCount": JNum(long(success)), "failedCount": JNum(long(failed)),
+    "results": JArr(rows.toList())
+  ]) }
+}
+
+export def execute(r: Request, get: (String, List<String>) => Fetch): Reply = {
+  val q = r.query
+  if(r.command == "read") {
+    val page = readSafely(r, q.text, get)
+    val code = if(page.error == "") 0 else exitCode(page.error)
+    return page.data match {
+      case JObj(data) => Reply { exitCode = code; data = JObj(Map#put(data, "exitCode", JNum(long(code)))) }
+      case _ => failure("internal")
+    }
+  }
+  mutable headers: List<String> = []
+  if(q.engine == "brave") {
+    val key = getOrElse("BRAVE_SEARCH_API_KEY", "")
+    if(key == "" || contains(key, "\r") || contains(key, "\n") || length(key) > 1024)
+      return failure("authentication", "Set BRAVE_SEARCH_API_KEY to use Brave Search")
+    headers = ["Accept: application/json", "X-Subscription-Token: " + key]
+  }
+  val response = get(searchUrl(q), headers)
+  if(response.error != "") return failure(response.error, "Search request failed", response.status)
+  parseResults(q, response.body) match {
+    case Ok(page) => readResults(r, page, get)
+    case Err(code) => failure(code, "Search response rejected", response.status)
+  }
+}
