@@ -7,6 +7,8 @@
   </tr>
 </table>
 
+**Latest downloads for Windows x64** · [GUI + CLI (ZIP)](https://github.com/klassic/krown/releases/latest/download/Krown-Windows-x64.zip) · [CLI only (ZIP)](https://github.com/klassic/krown/releases/latest/download/Krown-CLI-Windows-x64.zip)
+
 Krown is a Windows x64 browser written in [Klassic](https://github.com/klassic/klassic). Use `krown-cli.exe` to search and read sources from an agent or script. Open `Krown.exe` for a tabbed Japanese interface built with `std.gui` and Microsoft Edge WebView2.
 
 ## Search without a GUI

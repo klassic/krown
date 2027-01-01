@@ -7,6 +7,8 @@
   </tr>
 </table>
 
+**最新版をダウンロード（Windows x64）** · [GUI＋CLI 版（ZIP）](https://github.com/klassic/krown/releases/latest/download/Krown-Windows-x64.zip) · [CLI 単体版（ZIP）](https://github.com/klassic/krown/releases/latest/download/Krown-CLI-Windows-x64.zip)
+
 Krown は [Klassic](https://github.com/klassic/klassic) で作った Windows x64 向けのブラウザーです。AI やスクリプトからは `krown-cli.exe` で検索し、出典付きの本文を取得できます。`Krown.exe` は `std.gui` と Microsoft Edge WebView2 を使った日本語のタブブラウザーです。
 
 ## 画面を開かずに検索する
