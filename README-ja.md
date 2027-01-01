@@ -95,6 +95,10 @@ ZIP は `build\` に作ります。コンパイラは `-Compiler` または環�
 
 `-Test` は固定データと別プロセスで CLI を検証します。GUI もビルドする場合は、一時プロファイルとローカルの HTTP サーバーで WebView2 の画面操作を確認します。描画プロセスの異常終了はイベントを模擬します。実際の外部検索は、GUI を閉じて `.\tools\check-live.ps1` で別に確認できます。
 
+## リリースの公開
+
+`v0.2.1` のような新しいバージョンタグを push すると、[Release ワークフロー](https://github.com/klassic/krown/actions/workflows/release.yml) が Windows x64 用の ZIP を 2 種類ビルドします。両方のテストに合格すると、GitHub Releases にまとめて公開します。`v0.2.1-rc.1` のようなタグはプレリリースになり、冒頭の最新版リンクは安定版のままです。**Run workflow** から手動で実行すると、公開せずに両方の ZIP とリリースノートを確認できます。
+
 ## 実装
 
 - [console.kl](https://github.com/klassic/krown/blob/main/src/console.kl) がコマンドと JSON Lines を受け付け、[retrieve.kl](https://github.com/klassic/krown/blob/main/src/retrieve.kl) が検索結果、通信、本文抽出をまとめます。

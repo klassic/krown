@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  # A manual run tests the same archives without creating a tag or release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
+    name: Build and test ${{ matrix.edition }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - edition: GUI + CLI
+            archive: Krown-Windows-x64.zip
+            cli_only: false
+          - edition: CLI only
+            archive: Krown-CLI-Windows-x64.zip
+            cli_only: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure WebView2 Runtime is available for the GUI test
+        if: ${{ !matrix.cli_only }}
+        shell: pwsh
+        run: |
+          $key = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $paths = "HKLM:\SOFTWARE\WOW6432Node\$key", "HKCU:\Software\$key"
+          $versions = Get-ItemPropertyValue -LiteralPath $paths -Name pv -ErrorAction SilentlyContinue
+          if ($versions | Where-Object { [version]$_ -gt [version]'0.0.0.0' }) { return }
+
+          $setup = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup
+          $signature = Get-AuthenticodeSignature -LiteralPath $setup
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') {
+            throw 'Unexpected WebView2 installer signature.'
+          }
+          $installer = Start-Process -FilePath $setup -ArgumentList '/silent','/install' -WindowStyle Hidden -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "WebView2 setup failed ($($installer.ExitCode))." }
+
+      - name: Build, package and test the extracted ZIP
+        shell: pwsh
+        env:
+          CLI_ONLY: ${{ matrix.cli_only }}
+        run: .\build.ps1 -CliOnly:($env:CLI_ONLY -eq 'true') -Test -Package
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-${{ matrix.archive }}
+          path: build/${{ matrix.archive }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Verify both packages and publish on tag push
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-*
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Check archives and prepare bilingual release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          gui=Krown-Windows-x64.zip
+          cli=Krown-CLI-Windows-x64.zip
+          for zip in "$gui" "$cli"; do
+            unzip -tq "$zip"
+            unzip -Z1 "$zip" > "$zip.files"
+            grep -Fxq 'krown-cli.exe' "$zip.files"
+          done
+          grep -Fxq 'Krown.exe' "$gui.files"
+          grep -Fxq 'KrownWeb.dll' "$gui.files"
+          if grep -Fxq -e 'Krown.exe' -e 'KrownWeb.dll' "$cli.files"; then
+            echo 'The CLI-only package contains GUI binaries.' >&2
+            exit 1
+          fi
+
+          docs="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
+          cat > release.md <<EOF
+          ## Windows x64
+
+          - **$gui** — Tabbed browser and CLI. Extract the ZIP and run Krown.exe alongside KrownWeb.dll. Requires [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+          - **$cli** — Standalone CLI for agents and scripts. Uses Windows' built-in curl.exe.
+
+          [English guide]($docs/README.md) · [CLI reference]($docs/docs/cli.md)
+
+          ## 日本語
+
+          - **$gui** — GUI＋CLI 版です。ZIP を展開し、KrownWeb.dll と同じフォルダーで Krown.exe を起動します。WebView2 Runtime が必要です。
+          - **$cli** — CLI 単体版です。Windows 標準の curl.exe を使い、画面を開かずに検索と本文取得ができます。
+
+          [日本語ガイド]($docs/README-ja.md)
+
+          ## SHA-256
+
+          EOF
+          sha256sum "$gui" "$cli" | sed 's/^/    /' >> release.md
+          cat release.md >> "$GITHUB_STEP_SUMMARY"
+
+      # Only this step receives the token. No repository code runs in this job.
+      - name: Publish the tested ZIPs together
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag no longer points to the tested commit." >&2
+            exit 1
+          fi
+          flags=()
+          if [[ "$tag" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Krown $tag" --notes-file release.md "${flags[@]}" \
+            Krown-Windows-x64.zip Krown-CLI-Windows-x64.zip

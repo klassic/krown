@@ -77,6 +77,10 @@ The ZIPs appear in `build\`. Supply `-Compiler` or set `KLASSIC_EXE` to select a
 
 `-Test` uses fixed responses and separate CLI processes. The full build also tests WebView2 against local HTTP pages in a temporary profile. The test simulates a renderer-exit event. To exercise a real public search separately, close the GUI and run `.\tools\check-live.ps1` from the source tree.
 
+## Publishing a release
+
+Push a new version tag such as `v0.2.1` to start the [Release workflow](https://github.com/klassic/krown/actions/workflows/release.yml). It builds and tests both Windows x64 ZIPs, then publishes them together on GitHub Releases. Tags such as `v0.2.1-rc.1` publish a prerelease and leave the latest stable downloads unchanged. **Run workflow** tests both packages and previews the notes without publishing.
+
 ## Implementation
 
 - [console.kl](https://github.com/klassic/krown/blob/main/src/console.kl) handles CLI arguments and JSON Lines. [retrieve.kl](https://github.com/klassic/krown/blob/main/src/retrieve.kl) combines provider results, public HTTP requests and static text extraction.
